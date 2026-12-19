@@ -1,0 +1,109 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Amiri", "Georgia", serif;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  --color-canvas: #f5f6f8;
+  --color-surface: #ffffff;
+  --color-ink: #171c26;
+  --color-ink-muted: #5b6472;
+  --color-hairline: #e2e5ea;
+  --color-accent: #1e40af;
+  --color-accent-hover: #1d4ed8;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f5f6f8;
+    color: #171c26;
+    direction: rtl;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  html.dark,
+  html.dark body {
+    background-color: #0f131a;
+    color: #e8ecf3;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.book-cover-shadow {
+  box-shadow:
+    0 12px 24px -10px rgba(23, 28, 38, 0.22),
+    0 4px 8px -4px rgba(23, 28, 38, 0.12),
+    inset -3px 0 6px rgba(0, 0, 0, 0.14);
+}
+
+.book-cover-shadow:hover {
+  box-shadow:
+    0 20px 32px -12px rgba(23, 28, 38, 0.28),
+    0 6px 12px -4px rgba(23, 28, 38, 0.14),
+    inset -3px 0 6px rgba(0, 0, 0, 0.16);
+}
+
+html.dark .book-cover-shadow {
+  box-shadow:
+    0 14px 28px -10px rgba(0, 0, 0, 0.6),
+    0 4px 10px -4px rgba(0, 0, 0, 0.45),
+    inset -3px 0 6px rgba(0, 0, 0, 0.28);
+}
+
+.paper-shadow {
+  box-shadow:
+    0 10px 30px -12px rgba(23, 28, 38, 0.16),
+    0 1px 3px rgba(23, 28, 38, 0.08);
+}
+
+html.dark .paper-shadow {
+  box-shadow:
+    0 14px 36px -12px rgba(0, 0, 0, 0.55),
+    0 1px 3px rgba(0, 0, 0, 0.4);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cfd5df;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #9aa4b2;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334055;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #4b5c77;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

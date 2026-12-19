@@ -1,0 +1,6 @@
+{
+  "name": "كتبي",
+  "description": "مكتبة دفاتر وكتب شخصية تتيح إنشاء الكتب وإضافة الملفات والصور، مع أدوات كتابة ورسم وتظليل وأشكال هندسية وتصدير الكتب بصيغة PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
