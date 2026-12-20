@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Copy,
   Eraser,
   FileDown,
@@ -22,6 +23,9 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Loader2,
+  Maximize2,
+  Minimize2,
+  MonitorUp,
   MousePointer2,
   PanelRightClose,
   PanelRightOpen,
@@ -31,7 +35,6 @@ import {
   Settings,
   Settings2,
   Shapes,
-  Sparkles,
   Star,
   Trash2,
   Type,
@@ -44,6 +47,7 @@ import type {
   Book,
   BookAttachment,
   BookPage,
+  CanvasImage,
   CanvasShape,
   CanvasText,
   LineStyle,
@@ -63,7 +67,13 @@ import {
   SHAPES_CATALOG,
 } from '../lib/constants';
 import { generateId } from '../lib/db';
-import { prewarmImageCache } from '../lib/imageCache';
+import { loadCachedImage, prewarmImageCache } from '../lib/imageCache';
+import {
+  computeInsertedImageBox,
+  extractImageFilesFromClipboardEvent,
+  prepareImageFile,
+  readImageFromClipboardApi,
+} from '../lib/imagePaste';
 import {
   fastImportPdfProgressive,
   readFileAsDataUrl,
@@ -74,13 +84,15 @@ import { AttachmentsDrawer } from './AttachmentsDrawer';
 import { ConfirmModal } from './ConfirmModal';
 import { FastPageCanvas, type PageSelectionState } from './FastPageCanvas';
 import { PageThumbnail } from './PageThumbnail';
-import { PdfElementEditorModal } from './PdfElementEditorModal';
 import { ShapePickerMenu } from './ShapePickerMenu';
 
 interface BookEditorProps {
   book: Book;
   settings: AppSettings;
   isStandaloneFile?: boolean;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  onOpenWriteOutside?: () => void;
   onConvertToBook?: () => void;
   onUpdateBook: (updated: Book) => void;
   onBack: () => void;
@@ -93,6 +105,9 @@ export function BookEditor({
   book,
   settings,
   isStandaloneFile = false,
+  isFullscreen = false,
+  onToggleFullscreen,
+  onOpenWriteOutside,
   onConvertToBook,
   onUpdateBook,
   onBack,
@@ -117,6 +132,7 @@ export function BookEditor({
   const [penSize, setPenSize] = useState(3.5);
   const [highlighterColor, setHighlighterColor] = useState('#FDE047');
   const [highlighterSize, setHighlighterSize] = useState(24);
+  const [eraserSize, setEraserSize] = useState(18);
   const [shapeStrokeColor, setShapeStrokeColor] = useState('#1E40AF');
   const [shapeFillColor, setShapeFillColor] = useState('#DBEAFE');
   const [shapeStrokeWidth, setShapeStrokeWidth] = useState(2.5);
@@ -131,7 +147,6 @@ export function BookEditor({
   // Selection & Inline text edit
   const [selection, setSelection] = useState<PageSelectionState | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
-  const [pdfEditorOpen, setPdfEditorOpen] = useState(false);
   const [zoom, setZoom] = useState(0.88);
   const [importingStatus, setImportingStatus] = useState<string | null>(null);
   const [deletePageConfirm, setDeletePageConfirm] = useState<string | null>(null);
@@ -145,6 +160,7 @@ export function BookEditor({
   const viewportRef = useRef<HTMLDivElement>(null);
   const pageElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const imageUploadRef = useRef<HTMLInputElement>(null);
+  const floatingImageUploadRef = useRef<HTMLInputElement>(null);
   const pdfUploadRef = useRef<HTMLInputElement>(null);
   const shapeMenuRef = useRef<HTMLDivElement>(null);
   const addPageMenuRef = useRef<HTMLDivElement>(null);
@@ -372,6 +388,16 @@ export function BookEditor({
         true,
         snapshot
       );
+    } else if (selection.kind === 'image') {
+      commitPageChange(
+        {
+          ...targetPage,
+          images: (targetPage.images || []).filter((im) => im.id !== selection.id),
+          updatedAt: Date.now(),
+        },
+        true,
+        snapshot
+      );
     } else {
       commitPageChange(
         {
@@ -446,6 +472,84 @@ export function BookEditor({
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [handleUndo, handleRedo, selection, deleteSelected]);
+
+  // Insert floating resizable image directly onto the active page (for Ctrl+V paste or button)
+  const insertFloatingImageBlob = useCallback(
+    async (blob: Blob, name = 'صورة ملصقة') => {
+      const targetPage =
+        bookRef.current.pages.find((p) => p.id === activePageId) || bookRef.current.pages[0];
+      if (!targetPage) return;
+
+      try {
+        const prepared = await prepareImageFile(blob, name, 1400);
+        await loadCachedImage(prepared.dataUrl).catch(() => null);
+        const box = computeInsertedImageBox(
+          prepared.width,
+          prepared.height,
+          targetPage.width,
+          targetPage.height,
+          0.62,
+          0.56
+        );
+        const newImg: CanvasImage = {
+          id: generateId('img'),
+          name: prepared.name,
+          dataUrl: prepared.dataUrl,
+          x: box.x,
+          y: box.y,
+          w: box.w,
+          h: box.h,
+          opacity: 1,
+        };
+        commitPageChange(
+          {
+            ...targetPage,
+            images: [...(targetPage.images || []), newImg],
+            updatedAt: Date.now(),
+          },
+          true,
+          targetPage
+        );
+        setTool('select');
+        setSelection({ pageId: targetPage.id, kind: 'image', id: newImg.id });
+        showToast('تم لصق الصورة — اسحب الزوايا للتكبير/التصغير أو اختر القلم للرسم عليها');
+      } catch {
+        showToast('تعذّر قراءة الصورة الملصقة');
+      }
+    },
+    [activePageId, commitPageChange, showToast]
+  );
+
+  // Global Ctrl+V paste listener for inserting resizable images anywhere in the editor
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      const files = extractImageFilesFromClipboardEvent(e);
+      if (files.length > 0) {
+        e.preventDefault();
+        void insertFloatingImageBlob(files[0], files[0].name || 'صورة ملصقة');
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [insertFloatingImageBlob]);
+
+  const handlePasteFloatingImageClick = async () => {
+    const blob = await readImageFromClipboardApi();
+    if (blob) {
+      await insertFloatingImageBlob(blob, 'صورة ملصقة');
+    } else {
+      // Fallback: prompt file picker so mobile/restricted browsers work effortlessly too
+      floatingImageUploadRef.current?.click();
+      showToast('يمكنك اختيار صورة الآن، أو استخدام Ctrl+V للصق المباشر');
+    }
+  };
 
   const startViewportPan = useCallback((pointerId: number, clientX: number, clientY: number) => {
     const vp = viewportRef.current;
@@ -559,6 +663,10 @@ export function BookEditor({
     selection?.kind === 'text'
       ? selectionPage?.texts.find((t) => t.id === selection.id)
       : undefined;
+  const selectedImage =
+    selection?.kind === 'image'
+      ? (selectionPage?.images || []).find((im) => im.id === selection.id)
+      : undefined;
 
   const updateSelectedShape = (patch: Partial<CanvasShape>) => {
     if (!selectionPage || !selectedShape) return;
@@ -570,6 +678,21 @@ export function BookEditor({
       },
       true,
       selectionPage
+    );
+  };
+
+  const updateSelectedImage = (patch: Partial<CanvasImage>, recordHistory = true) => {
+    if (!selectionPage || !selectedImage) return;
+    commitPageChange(
+      {
+        ...selectionPage,
+        images: (selectionPage.images || []).map((im) =>
+          im.id === selectedImage.id ? { ...im, ...patch } : im
+        ),
+        updatedAt: Date.now(),
+      },
+      recordHistory,
+      recordHistory ? selectionPage : undefined
     );
   };
 
@@ -601,6 +724,23 @@ export function BookEditor({
         selectionPage
       );
       setSelection({ pageId: selectionPage.id, kind: 'shape', id: copy.id });
+    } else if (selection.kind === 'image' && selectedImage) {
+      const copy: CanvasImage = {
+        ...selectedImage,
+        id: generateId('img'),
+        x: Math.min(selectionPage.width - 60, selectedImage.x + 24),
+        y: Math.min(selectionPage.height - 60, selectedImage.y + 24),
+      };
+      commitPageChange(
+        {
+          ...selectionPage,
+          images: [...(selectionPage.images || []), copy],
+          updatedAt: Date.now(),
+        },
+        true,
+        selectionPage
+      );
+      setSelection({ pageId: selectionPage.id, kind: 'image', id: copy.id });
     } else if (selection.kind === 'text' && selectedText) {
       const copy: CanvasText = {
         ...selectedText,
@@ -922,7 +1062,7 @@ export function BookEditor({
   ];
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#F5F6F8] text-[#171C26] dark:bg-[#0F131A] dark:text-[#E8ECF3]">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#F6F3EC] text-[#141A24] dark:bg-[#0B0E14] dark:text-[#F2EFE8]">
       {/* Hidden File Inputs */}
       <input
         ref={imageUploadRef}
@@ -930,6 +1070,17 @@ export function BookEditor({
         accept="image/*"
         multiple
         onChange={handleUploadImagePages}
+        className="hidden"
+      />
+      <input
+        ref={floatingImageUploadRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void insertFloatingImageBlob(file, file.name);
+          e.target.value = '';
+        }}
         className="hidden"
       />
       <input
@@ -941,40 +1092,45 @@ export function BookEditor({
       />
 
       {/* Studio Top Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#E2E5EA] bg-white px-4 dark:border-[#263042] dark:bg-[#161C27]">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[#E4DDD0] bg-[#FFFEFC] px-4 dark:border-[#232A38] dark:bg-[#121620]">
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:text-[#98A4B8] dark:hover:bg-[#1F2736] dark:hover:text-[#E8ECF3] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-lg px-2 py-1 text-sm font-medium text-[#5D6574] transition-colors hover:bg-[#F3EFE6] hover:text-[#142544] dark:text-[#9FA8BA] dark:hover:bg-[#1B2230] dark:hover:text-[#F2EFE8] whitespace-nowrap shrink-0"
           >
             <ArrowRight className="h-4 w-4" />
-            <span className="font-display text-lg font-bold text-[#171C26] dark:text-[#E8ECF3]">كتبي</span>
+            <img
+              src="/src/assets/images/kutubi_book_logo_1797771083136.jpg"
+              alt="شعار كتبي"
+              className="h-7 w-7 rounded-md object-cover ring-1 ring-[#B08A4F]/45 dark:ring-[#D4B47C]/50"
+            />
+            <span className="font-display text-lg font-bold text-[#142544] dark:text-[#D4B47C]">كتبي</span>
           </button>
 
-          <span className="h-5 w-px bg-[#E2E5EA] dark:bg-[#263042]" aria-hidden="true" />
+          <span className="h-5 w-px bg-[#E4DDD0] dark:bg-[#232A38]" aria-hidden="true" />
 
           {isStandaloneFile ? (
             <div className="flex min-w-0 items-center gap-2 px-1">
-              <FileText className="h-4 w-4 shrink-0 text-[#1E40AF] dark:text-[#60A5FA]" />
-              <span className="truncate font-semibold text-sm text-[#171C26] dark:text-[#E8ECF3]">{book.title}</span>
+              <FileText className="h-4 w-4 shrink-0 text-[#B08A4F] dark:text-[#D4B47C]" />
+              <span className="truncate font-semibold text-sm text-[#141A24] dark:text-[#F2EFE8]">{book.title}</span>
             </div>
           ) : (
             <button
               type="button"
               onClick={onEditBookMeta}
-              className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-right transition-colors hover:bg-[#F5F6F8] dark:hover:bg-[#1F2736]"
+              className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-right transition-colors hover:bg-[#F3EFE6] dark:hover:bg-[#1B2230]"
               title="تعديل عنوان الكتاب أو الغلاف أو اللون"
             >
               <span
-                className="h-3 w-3 shrink-0 rounded-full ring-1 ring-black/15 dark:ring-white/20"
+                className="h-3 w-3 shrink-0 rounded-full ring-1 ring-[#B08A4F]/50 dark:ring-[#D4B47C]/50"
                 style={{ backgroundColor: book.color }}
               />
-              <span className="truncate font-semibold text-sm text-[#171C26] dark:text-[#E8ECF3]">{book.title}</span>
+              <span className="truncate font-semibold text-sm text-[#141A24] dark:text-[#F2EFE8]">{book.title}</span>
             </button>
           )}
 
-          <span className="hidden text-xs text-[#5B6472] dark:text-[#98A4B8] tabular-nums md:inline whitespace-nowrap shrink-0">
+          <span className="hidden text-xs text-[#6B7280] dark:text-[#9FA8BA] tabular-nums md:inline whitespace-nowrap shrink-0">
             · صفحة {activePageIndex + 1} من {book.pages.length}
           </span>
         </div>
@@ -985,7 +1141,7 @@ export function BookEditor({
             type="button"
             onClick={handleUndo}
             disabled={!canUndo}
-            className="rounded-lg p-2 text-[#171C26] transition-colors hover:bg-[#F5F6F8] disabled:opacity-35 dark:text-[#E8ECF3] dark:hover:bg-[#1F2736]"
+            className="rounded-lg p-2 text-[#141A24] transition-colors hover:bg-[#F3EFE6] disabled:opacity-35 dark:text-[#F2EFE8] dark:hover:bg-[#1B2230]"
             title="تراجع (Ctrl+Z)"
           >
             <Undo2 className="h-4 w-4" />
@@ -994,16 +1150,16 @@ export function BookEditor({
             type="button"
             onClick={handleRedo}
             disabled={!canRedo}
-            className="rounded-lg p-2 text-[#171C26] transition-colors hover:bg-[#F5F6F8] disabled:opacity-35 dark:text-[#E8ECF3] dark:hover:bg-[#1F2736]"
+            className="rounded-lg p-2 text-[#141A24] transition-colors hover:bg-[#F3EFE6] disabled:opacity-35 dark:text-[#F2EFE8] dark:hover:bg-[#1B2230]"
             title="إعادة (Ctrl+Y)"
           >
             <Redo2 className="h-4 w-4" />
           </button>
-          <span className="mx-1.5 h-5 w-px bg-[#E2E5EA] dark:bg-[#263042]" aria-hidden="true" />
+          <span className="mx-1.5 h-5 w-px bg-[#E4DDD0] dark:bg-[#232A38]" aria-hidden="true" />
           <button
             type="button"
             onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.15).toFixed(2))))}
-            className="rounded-lg p-2 text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:text-[#98A4B8] dark:hover:bg-[#1F2736] dark:hover:text-[#E8ECF3]"
+            className="rounded-lg p-2 text-[#5D6574] transition-colors hover:bg-[#F3EFE6] hover:text-[#141A24] dark:text-[#9FA8BA] dark:hover:bg-[#1B2230] dark:hover:text-[#F2EFE8]"
             title="تصغير"
           >
             <ZoomOut className="h-4 w-4" />
@@ -1011,7 +1167,7 @@ export function BookEditor({
           <button
             type="button"
             onClick={() => setZoom(0.88)}
-            className="min-w-[52px] rounded-lg px-2 py-1 text-center text-xs font-medium text-[#171C26] tabular-nums hover:bg-[#F5F6F8] dark:text-[#E8ECF3] dark:hover:bg-[#1F2736]"
+            className="min-w-[52px] rounded-lg px-2 py-1 text-center text-xs font-medium text-[#141A24] tabular-nums hover:bg-[#F3EFE6] dark:text-[#F2EFE8] dark:hover:bg-[#1B2230]"
             title="إعادة ضبط التكبير"
           >
             {Math.round(zoom * 100)}%
@@ -1019,7 +1175,7 @@ export function BookEditor({
           <button
             type="button"
             onClick={() => setZoom((z) => Math.min(3, Number((z + 0.15).toFixed(2))))}
-            className="rounded-lg p-2 text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:text-[#98A4B8] dark:hover:bg-[#1F2736] dark:hover:text-[#E8ECF3]"
+            className="rounded-lg p-2 text-[#5D6574] transition-colors hover:bg-[#F3EFE6] hover:text-[#141A24] dark:text-[#9FA8BA] dark:hover:bg-[#1B2230] dark:hover:text-[#F2EFE8]"
             title="تكبير"
           >
             <ZoomIn className="h-4 w-4" />
@@ -1027,34 +1183,58 @@ export function BookEditor({
         </div>
 
         {/* Left Actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {isStandaloneFile && onConvertToBook ? (
             <button
               type="button"
               onClick={onConvertToBook}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-1.5 text-xs font-medium text-[#171C26] transition-colors hover:bg-[#F5F6F8] dark:border-[#263042] dark:bg-[#1D2533] dark:text-[#E8ECF3] dark:hover:bg-[#253042] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:bg-[#F8F5EE] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 whitespace-nowrap shrink-0"
             >
-              <BookPlus className="h-3.5 w-3.5 text-[#1E40AF] dark:text-[#60A5FA]" />
+              <BookPlus className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
               <span className="hidden sm:inline">تحويل إلى كتاب</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setAttachmentsOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-1.5 text-xs font-medium text-[#171C26] transition-colors hover:bg-[#F5F6F8] dark:border-[#263042] dark:bg-[#1D2533] dark:text-[#E8ECF3] dark:hover:bg-[#253042] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:bg-[#F8F5EE] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 whitespace-nowrap shrink-0"
             >
-              <Paperclip className="h-3.5 w-3.5 text-[#5B6472] dark:text-[#98A4B8]" />
-              <span>الملفات</span>
+              <Paperclip className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
+              <span className="hidden md:inline">الملفات</span>
               {book.attachments.length > 0 && (
-                <span className="text-[#5B6472] dark:text-[#98A4B8] tabular-nums">({book.attachments.length})</span>
+                <span className="text-[#5D6574] dark:text-[#9FA8BA] tabular-nums">({book.attachments.length})</span>
               )}
+            </button>
+          )}
+
+          {onOpenWriteOutside && (
+            <button
+              type="button"
+              onClick={onOpenWriteOutside}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#B08A4F]/55 bg-[#FBF7EE] px-3 py-1.5 text-xs font-semibold text-[#7A5B2A] transition-colors hover:bg-[#F4ECDA] dark:border-[#D4B47C]/45 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22 whitespace-nowrap shrink-0"
+              title="الكتابة والرسم فوق أي تطبيق أو شاشة خارجية"
+            >
+              <MonitorUp className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">اكتب فالخارج</span>
+            </button>
+          )}
+
+          {onToggleFullscreen && (
+            <button
+              type="button"
+              onClick={onToggleFullscreen}
+              className="inline-flex items-center justify-center rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] p-1.5 text-[#5D6574] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#9FA8BA] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] shrink-0"
+              title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
+              aria-label={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
+            >
+              {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             </button>
           )}
 
           <button
             type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center justify-center rounded-lg border border-[#E2E5EA] bg-white p-1.5 text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:border-[#263042] dark:bg-[#1D2533] dark:text-[#98A4B8] dark:hover:bg-[#253042] dark:hover:text-[#E8ECF3] shrink-0"
+            className="inline-flex items-center justify-center rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] p-1.5 text-[#5D6574] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#9FA8BA] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] shrink-0"
             title="الإعدادات (المظهر وعرض الصفحات)"
             aria-label="الإعدادات"
           >
@@ -1063,18 +1243,8 @@ export function BookEditor({
 
           <button
             type="button"
-            onClick={() => setPdfEditorOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E40AF]/35 bg-[#1E40AF]/8 px-3 py-1.5 text-xs font-semibold text-[#1E40AF] transition-colors hover:bg-[#1E40AF]/15 dark:border-[#60A5FA]/40 dark:bg-[#3B82F6]/20 dark:text-[#93C5FD] dark:hover:bg-[#3B82F6]/30 whitespace-nowrap shrink-0"
-            title="تعديل عناصر كل صفحة في الملف (الألوان، الخطوط، الأماكن، الخلفية، الإضافة والحذف)"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>تعديل pdf</span>
-          </button>
-
-          <button
-            type="button"
             onClick={onExportPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E40AF] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#142544] px-3.5 py-1.5 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#1D3561] dark:bg-[#D4B47C] dark:text-[#0F131C] dark:hover:bg-[#E1C592] whitespace-nowrap shrink-0"
           >
             <FileDown className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">تصدير PDF</span>
@@ -1083,7 +1253,7 @@ export function BookEditor({
       </header>
 
       {/* Primary Organized Drawing Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] bg-white px-4 py-2 dark:border-[#263042] dark:bg-[#161C27]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E4DDD0] bg-[#FFFEFC] px-4 py-2 dark:border-[#232A38] dark:bg-[#121620]">
         {/* Main Tools */}
         <div className="flex items-center gap-1 overflow-x-auto">
           <button
@@ -1123,8 +1293,8 @@ export function BookEditor({
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
-                    ? 'bg-[#1E40AF] text-white shadow-sm dark:bg-[#3B82F6]'
-                    : 'text-[#171C26] hover:bg-[#F5F6F8] dark:text-[#C5CFDF] dark:hover:bg-[#1F2736]'
+                    ? 'bg-[#142544] text-[#FAF7F0] shadow-sm dark:bg-[#D4B47C] dark:text-[#0F131C]'
+                    : 'text-[#141A24] hover:bg-[#F3EFE6] dark:text-[#CFCAC0] dark:hover:bg-[#1B2230]'
                 }`}
               >
                 <Icon className="h-4 w-4" />
@@ -1144,8 +1314,8 @@ export function BookEditor({
               }}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 tool === 'shape'
-                  ? 'bg-[#1E40AF] text-white shadow-sm dark:bg-[#3B82F6]'
-                  : 'text-[#171C26] hover:bg-[#F5F6F8] dark:text-[#C5CFDF] dark:hover:bg-[#1F2736]'
+                  ? 'bg-[#142544] text-[#FAF7F0] shadow-sm dark:bg-[#D4B47C] dark:text-[#0F131C]'
+                  : 'text-[#141A24] hover:bg-[#F3EFE6] dark:text-[#CFCAC0] dark:hover:bg-[#1B2230]'
               }`}
             >
               <Shapes className="h-4 w-4" />
@@ -1246,6 +1416,16 @@ export function BookEditor({
 
           <button
             type="button"
+            onClick={handlePasteFloatingImageClick}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#B08A4F]/45 bg-[#FBF7EE] px-2.5 py-1.5 text-xs font-medium text-[#7A5B2A] transition-colors hover:bg-[#F3EAD5] dark:border-[#D4B47C]/40 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22 whitespace-nowrap shrink-0"
+            title="لصق صورة فوق الصفحة للتحريك والتكبير والتصغير والرسم عليها (Ctrl+V)"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">لصق صورة</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => imageUploadRef.current?.click()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-xs font-medium text-[#171C26] transition-colors hover:bg-[#F5F6F8] dark:border-[#263042] dark:bg-[#1D2533] dark:text-[#E8ECF3] dark:hover:bg-[#253042] whitespace-nowrap shrink-0"
             title="إضافة صور كصفحات"
@@ -1266,7 +1446,7 @@ export function BookEditor({
       </div>
 
       {/* Contextual Properties Strip */}
-      <div className="flex min-h-[44px] shrink-0 items-center gap-4 overflow-x-auto border-b border-[#E2E5EA] bg-[#FAFBFD] px-4 py-1.5 text-xs dark:border-[#263042] dark:bg-[#111620]">
+      <div className="flex min-h-[44px] shrink-0 items-center gap-4 overflow-x-auto border-b border-[#E4DDD0] bg-[#FAF8F3] px-4 py-1.5 text-xs dark:border-[#232A38] dark:bg-[#0E121A]">
         {tool === 'pen' && (
           <>
             <div className="flex items-center gap-1.5">
@@ -1357,15 +1537,30 @@ export function BookEditor({
 
         {tool === 'eraser' && (
           <div className="flex items-center gap-3 whitespace-nowrap">
-            <span className="text-[#5B6472] dark:text-[#98A4B8]">
-              اسحب الممحاة فوق خطوط القلم أو التظليل لمسحها.
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-[#5D6574] dark:text-[#9FA8BA]">حجم الممحاة:</span>
+              <input
+                type="range"
+                min={6}
+                max={60}
+                value={eraserSize}
+                onChange={(e) => setEraserSize(Number(e.target.value))}
+                className="w-24 accent-[#142544] dark:accent-[#D4B47C]"
+              />
+              <span className="w-6 tabular-nums font-medium text-[#141A24] dark:text-[#F2EFE8]">
+                {eraserSize}
+              </span>
+            </div>
+            <span className="h-4 w-px bg-[#E4DDD0] dark:bg-[#232A38]" />
+            <span className="text-[#5D6574] dark:text-[#9FA8BA]">
+              تمسح الجزء الذي تمرّ عليه فقط دون حذف باقي الخط.
             </span>
             <button
               type="button"
               onClick={() => setClearDrawingsConfirm(true)}
               className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 font-medium text-[#DC2626] transition-colors hover:bg-red-100 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-400 dark:hover:bg-red-950/70"
             >
-              مسح جميع الرسوم الحرة في هذه الصفحة
+              مسح كل الرسوم الحرة
             </button>
           </div>
         )}
@@ -1681,6 +1876,54 @@ export function BookEditor({
 
         {tool === 'select' && selection && (
           <div className="flex items-center gap-1.5 mr-auto whitespace-nowrap">
+            {selectedImage && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setTool('pen')}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#142544] px-2.5 py-1 font-medium text-[#FAF7F0] hover:bg-[#1D3561] dark:bg-[#D4B47C] dark:text-[#0F131C]"
+                >
+                  <PenTool className="h-3.5 w-3.5" />
+                  رسم فوق الصورة
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSelectedImage({
+                      w: Math.round(selectedImage.w * 1.15),
+                      h: Math.round(selectedImage.h * 1.15),
+                    })
+                  }
+                  className="rounded-md border border-[#E4DDD0] bg-[#FFFEFC] px-2 py-1 font-medium text-[#141A24] hover:bg-[#F3EFE6] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#F2EFE8]"
+                >
+                  تكبير +
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSelectedImage({
+                      w: Math.max(36, Math.round(selectedImage.w * 0.85)),
+                      h: Math.max(36, Math.round(selectedImage.h * 0.85)),
+                    })
+                  }
+                  className="rounded-md border border-[#E4DDD0] bg-[#FFFEFC] px-2 py-1 font-medium text-[#141A24] hover:bg-[#F3EFE6] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#F2EFE8]"
+                >
+                  تصغير −
+                </button>
+                <div className="flex items-center gap-1 px-1">
+                  <span className="text-[#5D6574] dark:text-[#9FA8BA]">الشفافية:</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={1}
+                    step={0.05}
+                    value={selectedImage.opacity ?? 1}
+                    onChange={(e) => updateSelectedImage({ opacity: Number(e.target.value) }, false)}
+                    className="w-16 accent-[#142544] dark:accent-[#D4B47C]"
+                  />
+                </div>
+              </>
+            )}
             {selectedShape && (
               <button
                 type="button"
@@ -1731,16 +1974,16 @@ export function BookEditor({
       <div className="relative flex flex-1 min-h-0 overflow-hidden">
         {/* Right Pages Sidebar (in RTL) */}
         {sidebarOpen && (
-          <aside className="flex w-60 shrink-0 flex-col border-l border-[#E2E5EA] bg-white dark:border-[#263042] dark:bg-[#161C27]">
-            <div className="flex items-center justify-between border-b border-[#E2E5EA] px-3.5 py-2.5 dark:border-[#263042]">
-              <span className="text-xs font-semibold text-[#171C26] dark:text-[#E8ECF3]">
+          <aside className="flex w-60 shrink-0 flex-col border-l border-[#E4DDD0] bg-[#FFFEFC] dark:border-[#232A38] dark:bg-[#121620]">
+            <div className="flex items-center justify-between border-b border-[#E4DDD0] px-3.5 py-2.5 dark:border-[#232A38]">
+              <span className="text-xs font-semibold text-[#141A24] dark:text-[#F2EFE8]">
                 صفحات الكتاب ({book.pages.length})
               </span>
               <div ref={addPageMenuRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setAddPageMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#1E40AF]/10 px-2 py-1 text-xs font-medium text-[#1E40AF] transition-colors hover:bg-[#1E40AF]/15 dark:bg-[#3B82F6]/20 dark:text-[#93C5FD] dark:hover:bg-[#3B82F6]/30 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#B08A4F]/15 px-2 py-1 text-xs font-medium text-[#7A5B2A] transition-colors hover:bg-[#B08A4F]/25 dark:bg-[#D4B47C]/15 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/25 whitespace-nowrap"
                 >
                   <FilePlus2 className="h-3.5 w-3.5" />
                   صفحة جديدة
@@ -1797,10 +2040,10 @@ export function BookEditor({
                 return (
                   <div
                     key={page.id}
-                    className={`group rounded-xl border p-2 transition-all ${
+                    className={`group rounded-xl border p-2 transition-colors ${
                       isActive
-                        ? 'border-[#1E40AF] bg-[#1E40AF]/5 ring-1 ring-[#1E40AF]/20 dark:border-[#60A5FA] dark:bg-[#1E40AF]/20 dark:ring-[#60A5FA]/30'
-                        : 'border-[#E2E5EA] bg-[#F5F6F8]/40 hover:border-[#CBD5E1] dark:border-[#263042] dark:bg-[#1D2533]/60 dark:hover:border-[#3B4A66]'
+                        ? 'border-[#B08A4F] bg-[#FBF7EE] ring-1 ring-[#B08A4F]/25 dark:border-[#D4B47C] dark:bg-[#D4B47C]/10 dark:ring-[#D4B47C]/25'
+                        : 'border-[#E4DDD0] bg-[#FAF8F3] hover:border-[#C9B99B] dark:border-[#232A38] dark:bg-[#171C26] dark:hover:border-[#3A4356]'
                     }`}
                   >
                     <button
@@ -1831,8 +2074,8 @@ export function BookEditor({
                         onClick={() => handleSetPageAsCover(page)}
                         className={`mt-1.5 flex w-full items-center justify-center gap-1 rounded-md py-1 text-[10px] font-medium transition-colors ${
                           isCover
-                            ? 'bg-[#1E40AF] text-white dark:bg-[#3B82F6]'
-                            : 'bg-white border border-[#E2E5EA] text-[#5B6472] hover:border-[#1E40AF] hover:text-[#1E40AF] dark:border-[#2D3A4F] dark:bg-[#161C27] dark:text-[#98A4B8] dark:hover:border-[#60A5FA] dark:hover:text-[#93C5FD]'
+                            ? 'bg-[#142544] text-[#FAF7F0] dark:bg-[#D4B47C] dark:text-[#0F131C]'
+                            : 'bg-[#FFFEFC] border border-[#E4DDD0] text-[#5D6574] hover:border-[#B08A4F] hover:text-[#7A5B2A] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#9FA8BA] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C]'
                         }`}
                       >
                         <Star className={`h-3 w-3 ${isCover ? 'fill-current' : ''}`} />
@@ -1896,7 +2139,7 @@ export function BookEditor({
           onPointerUp={handleViewportPointerUp}
           onPointerCancel={handleViewportPointerUp}
           data-pan-backdrop="true"
-          className={`relative flex-1 overflow-auto bg-[#E9EDF2] p-5 sm:p-10 touch-none dark:bg-[#0B0E14] ${
+          className={`fast-scroll-viewport relative flex-1 overflow-auto bg-[#ECE8DF] p-5 sm:p-10 dark:bg-[#080A0F] ${
             tool === 'hand' || spacePressed ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
           }`}
         >
@@ -1920,6 +2163,7 @@ export function BookEditor({
                       penSize={penSize}
                       highlighterColor={highlighterColor}
                       highlighterSize={highlighterSize}
+                      eraserSize={eraserSize}
                       selectedShapeType={selectedShapeType}
                       shapeStrokeColor={shapeStrokeColor}
                       shapeFillColor={shapeFillColor}
@@ -1995,6 +2239,7 @@ export function BookEditor({
                     penSize={penSize}
                     highlighterColor={highlighterColor}
                     highlighterSize={highlighterSize}
+                    eraserSize={eraserSize}
                     selectedShapeType={selectedShapeType}
                     shapeStrokeColor={shapeStrokeColor}
                     shapeFillColor={shapeFillColor}
@@ -2139,16 +2384,6 @@ export function BookEditor({
           setClearDrawingsConfirm(false);
         }}
         onCancel={() => setClearDrawingsConfirm(false)}
-      />
-
-      {/* Full-Control Page-by-Page PDF Element Editor Studio */}
-      <PdfElementEditorModal
-        open={pdfEditorOpen}
-        book={book}
-        initialPageId={activePage?.id || book.pages[0]?.id || ''}
-        onUpdateBook={onUpdateBook}
-        onClose={() => setPdfEditorOpen(false)}
-        onExportPdf={onExportPdf}
       />
     </div>
   );

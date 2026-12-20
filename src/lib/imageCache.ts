@@ -28,9 +28,16 @@ export function loadCachedImage(src: string): Promise<HTMLImageElement> {
     img.crossOrigin = 'anonymous';
     img.decoding = 'async';
     img.onload = () => {
-      decodedCache.set(src, img);
-      inflightCache.delete(src);
-      resolve(img);
+      const finish = () => {
+        decodedCache.set(src, img);
+        inflightCache.delete(src);
+        resolve(img);
+      };
+      if (typeof img.decode === 'function') {
+        img.decode().then(finish).catch(finish);
+      } else {
+        finish();
+      }
     };
     img.onerror = (err) => {
       inflightCache.delete(src);

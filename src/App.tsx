@@ -7,6 +7,9 @@ import {
   FileImage,
   FileText,
   Loader2,
+  Maximize2,
+  Minimize2,
+  MonitorUp,
   Plus,
   Search,
   Settings,
@@ -38,12 +41,14 @@ import {
   readImageDimensions,
 } from './lib/pdfService';
 import { createSeedBooks } from './lib/seed';
+import { useFullscreen } from './hooks/useFullscreen';
 import { BookCoverCard } from './components/BookCoverCard';
 import { BookEditor } from './components/BookEditor';
 import { BookModal } from './components/BookModal';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ExportPdfModal } from './components/ExportPdfModal';
 import { SettingsModal } from './components/SettingsModal';
+import { WriteOutsideModal } from './components/WriteOutsideModal';
 
 type SortMode = 'recent' | 'pages' | 'title';
 
@@ -81,7 +86,9 @@ export default function App() {
   // App Preferences (persisted in localStorage)
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
 
-  // Modals
+  // Modals & Fullscreen
+  const { isFullscreen, enterFullscreen, toggleFullscreen } = useFullscreen();
+  const [writeOutsideOpen, setWriteOutsideOpen] = useState(false);
   const [bookModalOpen, setBookModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
@@ -626,6 +633,9 @@ export default function App() {
         <BookEditor
           book={activeBook}
           settings={settings}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          onOpenWriteOutside={() => setWriteOutsideOpen(true)}
           onUpdateBook={handleUpdateBook}
           onBack={() => setActiveBookId(null)}
           onEditBookMeta={() => {
@@ -657,6 +667,14 @@ export default function App() {
           onChange={setSettings}
           onClose={() => setSettingsOpen(false)}
         />
+
+        <WriteOutsideModal
+          open={writeOutsideOpen}
+          isFullscreen={isFullscreen}
+          onEnterFullscreen={enterFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          onClose={() => setWriteOutsideOpen(false)}
+        />
       </>
     );
   }
@@ -668,6 +686,9 @@ export default function App() {
           book={activeFileAsBook}
           settings={settings}
           isStandaloneFile
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          onOpenWriteOutside={() => setWriteOutsideOpen(true)}
           onConvertToBook={() => handleConvertFileToBook(activeFile)}
           onUpdateBook={handleUpdateStandaloneFilePages}
           onBack={() => setActiveFileId(null)}
@@ -677,8 +698,8 @@ export default function App() {
         />
 
         {uploadingStatus && (
-          <div className="fixed bottom-6 left-6 z-40 flex items-center gap-2.5 rounded-xl border border-[#E2E5EA] bg-white px-4 py-2.5 text-xs font-medium text-[#171C26] shadow-xl dark:border-[#263042] dark:bg-[#161C27] dark:text-[#E8ECF3]">
-            <Loader2 className="h-4 w-4 animate-spin text-[#1E40AF] dark:text-[#60A5FA]" />
+          <div className="fixed bottom-6 left-6 z-40 flex items-center gap-2.5 rounded-xl border border-[#E4DDD0] bg-[#FFFEFC] px-4 py-2.5 text-xs font-medium text-[#141A24] shadow-xl dark:border-[#232A38] dark:bg-[#121620] dark:text-[#F2EFE8]">
+            <Loader2 className="h-4 w-4 animate-spin text-[#B08A4F] dark:text-[#D4B47C]" />
             <span>{uploadingStatus}</span>
           </div>
         )}
@@ -694,14 +715,22 @@ export default function App() {
           onChange={setSettings}
           onClose={() => setSettingsOpen(false)}
         />
+
+        <WriteOutsideModal
+          open={writeOutsideOpen}
+          isFullscreen={isFullscreen}
+          onEnterFullscreen={enterFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          onClose={() => setWriteOutsideOpen(false)}
+        />
       </>
     );
   }
 
   return (
     <div
-      className={`min-h-screen bg-[#F5F6F8] text-[#171C26] transition-colors dark:bg-[#0F131A] dark:text-[#E8ECF3] ${
-        dragOverLibrary ? 'ring-4 ring-inset ring-[#1E40AF]/30 dark:ring-[#60A5FA]/40' : ''
+      className={`min-h-screen bg-[#F6F3EC] text-[#141A24] transition-colors dark:bg-[#0B0E14] dark:text-[#F2EFE8] ${
+        dragOverLibrary ? 'ring-4 ring-inset ring-[#B08A4F]/45 dark:ring-[#D4B47C]/45' : ''
       }`}
       onDragOver={(e) => {
         e.preventDefault();
@@ -724,23 +753,30 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Clean 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#E2E5EA] bg-white/95 backdrop-blur-sm dark:border-[#263042] dark:bg-[#161C27]/95">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-6 px-6">
-          {/* Zone 1: Single wordmark */}
+      {/* Luxury Solid Top Bar (no backdrop-blur for peak scroll FPS) */}
+      <header className="sticky top-0 z-30 border-b border-[#E4DDD0] bg-[#FFFEFC] dark:border-[#232A38] dark:bg-[#121620]">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-5 sm:px-6">
+          {/* Zone 1: Luxury Book Emblem Logo */}
           <button
             type="button"
             onClick={() => {
               setSearchQuery('');
               setSortMode('recent');
             }}
-            className="font-display text-2xl font-bold tracking-tight text-[#171C26] dark:text-[#E8ECF3] whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0"
           >
-            كتبي
+            <img
+              src="/src/assets/images/kutubi_book_logo_1797771083136.jpg"
+              alt="شعار كتبي"
+              className="h-9 w-9 rounded-lg object-cover ring-1 ring-[#B08A4F]/45 dark:ring-[#D4B47C]/50"
+            />
+            <span className="font-display text-2xl font-bold tracking-tight text-[#142544] dark:text-[#F2EFE8]">
+              كتبي
+            </span>
           </button>
 
           {/* Zone 2: Clean Sort / Navigation Links */}
-          <nav className="hidden items-center gap-6 md:flex" aria-label="ترتيب الكتب">
+          <nav className="hidden items-center gap-7 lg:flex" aria-label="ترتيب الكتب">
             {[
               { id: 'recent' as SortMode, label: 'الأحدث' },
               { id: 'pages' as SortMode, label: 'الأكثر صفحات' },
@@ -754,30 +790,49 @@ export default function App() {
                   onClick={() => setSortMode(item.id)}
                   className={`relative py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'text-[#1E40AF] dark:text-[#60A5FA]'
-                      : 'text-[#5B6472] hover:text-[#171C26] dark:text-[#98A4B8] dark:hover:text-[#E8ECF3]'
+                      ? 'text-[#142544] dark:text-[#D4B47C]'
+                      : 'text-[#6B7280] hover:text-[#141A24] dark:text-[#9FA8BA] dark:hover:text-[#F2EFE8]'
                   }`}
                 >
                   {item.label}
                   {active && (
-                    <span className="absolute inset-x-0 -bottom-[19px] h-[2px] bg-[#1E40AF] dark:bg-[#60A5FA]" />
+                    <span className="absolute inset-x-0 -bottom-[20px] h-[2px] bg-[#B08A4F] dark:bg-[#D4B47C]" />
                   )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Settings & Primary Action */}
+          {/* Zone 3: Write Outside, Fullscreen, Settings & Primary Action */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setWriteOutsideOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#B08A4F]/55 bg-[#FBF7EE] px-3 py-2 text-xs sm:text-sm font-semibold text-[#7A5B2A] transition-colors hover:bg-[#F3EAD5] dark:border-[#D4B47C]/45 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22 whitespace-nowrap shrink-0"
+              title="تفعيل الكتابة والرسم فوق شاشة اللابتوب بالكامل وأي تطبيق خارجي"
+            >
+              <MonitorUp className="h-4 w-4" />
+              <span>اكتب فالخارج</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="inline-flex items-center justify-center rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] p-2 text-[#5D6574] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#9FA8BA] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] shrink-0"
+              title={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
+              aria-label={isFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
+            >
+              {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSettingsOpen(true)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-2 text-sm font-medium text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:border-[#263042] dark:bg-[#1D2533] dark:text-[#98A4B8] dark:hover:bg-[#253042] dark:hover:text-[#E8ECF3] whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] p-2 text-[#5D6574] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#9FA8BA] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] shrink-0"
               title="الإعدادات"
               aria-label="الإعدادات"
             >
               <Settings className="h-4 w-4" />
-              <span className="hidden sm:inline">الإعدادات</span>
             </button>
 
             <button
@@ -786,28 +841,29 @@ export default function App() {
                 setEditingBook(null);
                 setBookModalOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E40AF] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#142544] px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#FAF7F0] transition-colors hover:bg-[#1D3561] dark:bg-[#D4B47C] dark:text-[#0F131C] dark:hover:bg-[#E1C592] whitespace-nowrap shrink-0"
             >
               <Plus className="h-4 w-4" />
-              <span>كتاب جديد</span>
+              <span className="hidden sm:inline">كتاب جديد</span>
             </button>
           </div>
         </div>
+        <div className="gold-rule" aria-hidden="true" />
       </header>
 
       {/* Main Library Content */}
-      <main className="mx-auto max-w-7xl px-6 py-10">
+      <main className="mx-auto max-w-7xl px-5 sm:px-6 py-10">
         {/* Library Intro Row */}
-        <section className="mb-9 flex flex-col justify-between gap-5 border-b border-[#E2E5EA] pb-7 dark:border-[#263042] md:flex-row md:items-end">
-          <div className="max-w-xl">
-            <h1 className="font-display text-4xl font-bold leading-tight text-[#171C26] dark:text-[#E8ECF3] text-balance">
+        <section className="mb-10 flex flex-col justify-between gap-6 border-b border-[#E4DDD0] pb-8 dark:border-[#232A38] md:flex-row md:items-end">
+          <div className="max-w-2xl">
+            <h1 className="font-display text-4xl font-bold leading-tight text-[#142544] dark:text-[#F2EFE8] text-balance">
               مكتبتك الشخصية
             </h1>
-            <p className="mt-2 text-sm leading-relaxed text-[#5B6472] dark:text-[#98A4B8]">
-              أنشئ كتبك ودفاترك وأضف الصور والملفات، ثم اكتب وظلّل وارسم بالأشكال الهندسية وصدّر أي كتاب كملف PDF مرتّب.
+            <p className="mt-2.5 text-sm leading-relaxed text-[#5D6574] dark:text-[#9FA8BA]">
+              أنشئ كتبك ودفاترك وأضف الصور والملفات، واكتب بسرعة فائقة وارسم بالأشكال الهندسية، أو فعّل وضع الكتابة في الخارج للرسم فوق أي تطبيق.
             </p>
             {!loading && (
-              <div className="mt-3 flex items-center gap-2 text-xs text-[#5B6472] dark:text-[#98A4B8] tabular-nums">
+              <div className="mt-3.5 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9FA8BA] tabular-nums">
                 <span>
                   {books.length === 1
                     ? 'كتاب واحد'
@@ -815,23 +871,31 @@ export default function App() {
                       ? 'كتابان'
                       : `${books.length} كتب`}
                 </span>
-                <span aria-hidden="true">·</span>
+                <span className="text-[#B08A4F] dark:text-[#D4B47C]" aria-hidden="true">◆</span>
                 <span>{totalPages} صفحة</span>
-                <span aria-hidden="true">·</span>
+                <span className="text-[#B08A4F] dark:text-[#D4B47C]" aria-hidden="true">◆</span>
                 <span>محفوظة على جهازك</span>
               </div>
             )}
-            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+            <div className="mt-5 flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => standaloneUploadRef.current?.click()}
-                className="inline-flex items-center gap-2 rounded-lg border border-[#E2E5EA] bg-white px-4 py-2 text-sm font-medium text-[#171C26] transition-colors hover:border-[#1E40AF] hover:text-[#1E40AF] dark:border-[#263042] dark:bg-[#161C27] dark:text-[#E8ECF3] dark:hover:border-[#60A5FA] dark:hover:text-[#93C5FD] whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-4 py-2 text-sm font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap shrink-0"
               >
-                <Upload className="h-4 w-4" />
+                <Upload className="h-4 w-4 text-[#B08A4F] dark:text-[#D4B47C]" />
                 <span>رفع ملف بدون كتاب</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setWriteOutsideOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#B08A4F]/55 bg-[#FBF7EE] px-4 py-2 text-sm font-semibold text-[#7A5B2A] transition-colors hover:bg-[#F3EAD5] dark:border-[#D4B47C]/45 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22 whitespace-nowrap shrink-0"
+              >
+                <MonitorUp className="h-4 w-4" />
+                <span>اكتب فالخارج · تفعيل</span>
+              </button>
               {uploadingStatus && (
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E40AF] dark:text-[#60A5FA]">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#7A5B2A] dark:text-[#D4B47C]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   {uploadingStatus}
                 </span>
@@ -842,17 +906,17 @@ export default function App() {
           {/* Search & Mobile Sort */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             <div className="relative w-full sm:w-72">
-              <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#94A3B8] dark:text-[#64748B]" />
+              <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9A9080] dark:text-[#747E92]" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="ابحث في كتبك وملفاتك..."
-                className="w-full rounded-lg border border-[#E2E5EA] bg-white py-2 pr-9 pl-3.5 text-sm text-[#171C26] placeholder:text-[#94A3B8] focus:border-[#1E40AF] focus:outline-none focus:ring-2 focus:ring-[#1E40AF]/15 dark:border-[#263042] dark:bg-[#161C27] dark:text-[#E8ECF3] dark:placeholder:text-[#64748B] dark:focus:border-[#60A5FA]"
+                className="w-full rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] py-2 pr-9 pl-3.5 text-sm text-[#141A24] placeholder:text-[#9A9080] focus:border-[#B08A4F] focus:outline-none focus:ring-2 focus:ring-[#B08A4F]/15 dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:placeholder:text-[#747E92] dark:focus:border-[#D4B47C]"
               />
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg bg-[#E9EDF2] p-1 dark:bg-[#1D2533] md:hidden">
+            <div className="flex items-center gap-1 rounded-lg bg-[#EAE4D7] p-1 dark:bg-[#191F2C] lg:hidden">
               {[
                 { id: 'recent' as SortMode, label: 'الأحدث' },
                 { id: 'pages' as SortMode, label: 'الصفحات' },
@@ -864,8 +928,8 @@ export default function App() {
                   onClick={() => setSortMode(item.id)}
                   className={`flex-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                     sortMode === item.id
-                      ? 'bg-white text-[#171C26] shadow-sm dark:bg-[#0F131A] dark:text-[#E8ECF3]'
-                      : 'text-[#5B6472] dark:text-[#98A4B8]'
+                      ? 'bg-[#FFFEFC] text-[#142544] shadow-sm dark:bg-[#0B0E14] dark:text-[#D4B47C]'
+                      : 'text-[#5D6574] dark:text-[#9FA8BA]'
                   }`}
                 >
                   {item.label}
@@ -880,21 +944,21 @@ export default function App() {
           <div className="grid grid-cols-2 gap-x-6 gap-y-10 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {[1, 2, 3, 4].map((n) => (
               <div key={n} className="animate-pulse">
-                <div className="aspect-[3/4] w-full rounded-l-xl rounded-r-sm bg-[#E2E5EA] dark:bg-[#1D2533]" />
-                <div className="mt-3 h-4 w-3/4 rounded bg-[#E2E5EA] dark:bg-[#1D2533]" />
-                <div className="mt-1.5 h-3 w-1/2 rounded bg-[#E9EDF2] dark:bg-[#161C27]" />
+                <div className="aspect-[3/4] w-full rounded-l-xl rounded-r-sm bg-[#E4DDD0] dark:bg-[#191F2C]" />
+                <div className="mt-3 h-4 w-3/4 rounded bg-[#E4DDD0] dark:bg-[#191F2C]" />
+                <div className="mt-1.5 h-3 w-1/2 rounded bg-[#EDE8DD] dark:bg-[#121620]" />
               </div>
             ))}
           </div>
         ) : filteredBooks.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#CBD5E1] bg-white/70 px-6 py-20 text-center dark:border-[#334155] dark:bg-[#161C27]/60">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#F5F6F8] text-[#5B6472] dark:bg-[#1D2533] dark:text-[#98A4B8]">
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#D1C6B2] bg-[#FFFEFC]/80 px-6 py-20 text-center dark:border-[#2F3748] dark:bg-[#121620]/70">
+            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#F3EFE6] text-[#B08A4F] dark:bg-[#191F2C] dark:text-[#D4B47C]">
               <BookOpen className="h-7 w-7" />
             </div>
-            <h2 className="text-lg font-semibold text-[#171C26] dark:text-[#E8ECF3]">
+            <h2 className="text-lg font-semibold text-[#142544] dark:text-[#F2EFE8]">
               {searchQuery ? 'لا توجد كتب مطابقة لبحثك' : 'مكتبتك فارغة حاليًا'}
             </h2>
-            <p className="mt-1.5 max-w-sm text-sm text-[#5B6472] dark:text-[#98A4B8]">
+            <p className="mt-1.5 max-w-sm text-sm text-[#5D6574] dark:text-[#9FA8BA]">
               {searchQuery
                 ? 'جرّب البحث بكلمة مختلفة أو امسح مربع البحث.'
                 : 'ابدأ بإنشاء أول كتاب لك واختر له لونًا وصورة غلاف، ثم أضف الملفات والرسومات بداخله.'}
@@ -909,7 +973,7 @@ export default function App() {
                   setBookModalOpen(true);
                 }
               }}
-              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#1E40AF] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB]"
+              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#142544] px-5 py-2.5 text-sm font-medium text-[#FAF7F0] transition-colors hover:bg-[#1D3561] dark:bg-[#D4B47C] dark:text-[#0F131C] dark:hover:bg-[#E1C592]"
             >
               {searchQuery ? (
                 'عرض كل الكتب'
@@ -947,8 +1011,8 @@ export default function App() {
                 }}
                 className="group flex flex-col text-right focus:outline-none"
               >
-                <div className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-3 rounded-l-xl rounded-r-[4px] border-2 border-dashed border-[#CBD5E1] bg-white/60 text-[#5B6472] transition-all duration-200 group-hover:-translate-y-1 group-hover:border-[#1E40AF] group-hover:bg-white group-hover:text-[#1E40AF] dark:border-[#334155] dark:bg-[#161C27]/60 dark:text-[#98A4B8] dark:group-hover:border-[#60A5FA] dark:group-hover:bg-[#161C27] dark:group-hover:text-[#93C5FD]">
-                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[#F5F6F8] transition-colors group-hover:bg-[#1E40AF]/10 dark:bg-[#1D2533] dark:group-hover:bg-[#3B82F6]/20">
+                <div className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-3 rounded-l-xl rounded-r-[4px] border-2 border-dashed border-[#D1C6B2] bg-[#FFFEFC]/60 text-[#5D6574] transition-transform duration-200 group-hover:-translate-y-1 group-hover:border-[#B08A4F] group-hover:bg-[#FFFEFC] group-hover:text-[#142544] dark:border-[#2F3748] dark:bg-[#121620]/60 dark:text-[#9FA8BA] dark:group-hover:border-[#D4B47C] dark:group-hover:bg-[#121620] dark:group-hover:text-[#D4B47C]">
+                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[#F3EFE6] transition-colors group-hover:bg-[#B08A4F]/15 dark:bg-[#191F2C] dark:group-hover:bg-[#D4B47C]/15">
                     <Plus className="h-5 w-5" />
                   </span>
                   <span className="text-sm font-medium">إضافة كتاب جديد</span>
@@ -957,24 +1021,25 @@ export default function App() {
             )}
           </div>
         )}
+
         {/* Standalone Files Section (uploaded without a book) */}
         {!loading && filteredStandaloneFiles.length > 0 && (
-          <section className="mt-14 border-t border-[#E2E5EA] pt-9 dark:border-[#263042]">
+          <section className="mt-14 border-t border-[#E4DDD0] pt-9 dark:border-[#232A38]">
             <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
               <div>
-                <h2 className="font-display text-2xl font-bold text-[#171C26] dark:text-[#E8ECF3]">
+                <h2 className="font-display text-2xl font-bold text-[#142544] dark:text-[#F2EFE8]">
                   الملفات المستقلة
                 </h2>
-                <p className="mt-1 text-xs text-[#5B6472] dark:text-[#98A4B8]">
+                <p className="mt-1 text-xs text-[#5D6574] dark:text-[#9FA8BA]">
                   ملفات مرفوعة مباشرة بدون كتاب — اضغط على أي صورة أو ملف PDF للكتابة والرسم فوقه فورًا أو حوّله إلى كتاب.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => standaloneUploadRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-1.5 text-xs font-medium text-[#171C26] transition-colors hover:border-[#1E40AF] hover:text-[#1E40AF] dark:border-[#263042] dark:bg-[#161C27] dark:text-[#E8ECF3] dark:hover:border-[#60A5FA] dark:hover:text-[#93C5FD] whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap"
               >
-                <Upload className="h-3.5 w-3.5" />
+                <Upload className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
                 رفع ملف آخر
               </button>
             </div>
@@ -987,7 +1052,7 @@ export default function App() {
                 return (
                   <article
                     key={file.id}
-                    className="flex flex-col rounded-xl border border-[#E2E5EA] bg-white p-3.5 transition-shadow hover:shadow-md dark:border-[#263042] dark:bg-[#161C27]"
+                    className="flex flex-col rounded-xl border border-[#E4DDD0] bg-[#FFFEFC] p-3.5 transition-shadow hover:shadow-md dark:border-[#232A38] dark:bg-[#121620]"
                   >
                     <button
                       type="button"
@@ -1001,24 +1066,26 @@ export default function App() {
                         <img
                           src={thumbSrc}
                           alt={file.name}
-                          className="h-16 w-14 shrink-0 rounded-lg border border-[#E2E5EA] object-cover dark:border-[#263042]"
+                          decoding="async"
+                          loading="lazy"
+                          className="h-16 w-14 shrink-0 rounded-lg border border-[#E4DDD0] object-cover dark:border-[#2A3242]"
                         />
                       ) : (
-                        <div className="flex h-16 w-14 shrink-0 items-center justify-center rounded-lg bg-[#F5F6F8] dark:bg-[#1D2533]">
+                        <div className="flex h-16 w-14 shrink-0 items-center justify-center rounded-lg bg-[#F3EFE6] dark:bg-[#191F2C]">
                           {file.kind === 'image' ? (
                             <FileImage className="h-6 w-6 text-[#0F766E] dark:text-[#2DD4BF]" />
                           ) : file.kind === 'pdf' ? (
-                            <FileText className="h-6 w-6 text-[#DC2626] dark:text-[#F87171]" />
+                            <FileText className="h-6 w-6 text-[#B91C1C] dark:text-[#F87171]" />
                           ) : (
-                            <File className="h-6 w-6 text-[#1E40AF] dark:text-[#60A5FA]" />
+                            <File className="h-6 w-6 text-[#142544] dark:text-[#D4B47C]" />
                           )}
                         </div>
                       )}
                       <div className="min-w-0 flex-1">
-                        <h3 className="truncate text-sm font-semibold text-[#171C26] dark:text-[#E8ECF3]" title={file.name}>
+                        <h3 className="truncate text-sm font-semibold text-[#141A24] dark:text-[#F2EFE8]" title={file.name}>
                           {file.name}
                         </h3>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#5B6472] dark:text-[#98A4B8] tabular-nums">
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#6B7280] dark:text-[#9FA8BA] tabular-nums">
                           <span>{formatFileSize(file.size)}</span>
                           {file.pages && file.pages.length > 0 && (
                             <>
@@ -1030,18 +1097,18 @@ export default function App() {
                           <span>{formatArabicDate(file.updatedAt)}</span>
                         </div>
                         {canAnnotate && (
-                          <span className="mt-1.5 inline-block text-xs font-medium text-[#1E40AF] dark:text-[#60A5FA]">
+                          <span className="mt-1.5 inline-block text-xs font-medium text-[#7A5B2A] dark:text-[#D4B47C]">
                             فتح للكتابة والرسم
                           </span>
                         )}
                       </div>
                     </button>
 
-                    <div className="mt-3 flex items-center justify-end gap-1.5 border-t border-[#E2E5EA]/70 pt-2.5 dark:border-[#263042]">
+                    <div className="mt-3 flex items-center justify-end gap-1.5 border-t border-[#E4DDD0]/80 pt-2.5 dark:border-[#232A38]">
                       <button
                         type="button"
                         onClick={() => handleConvertFileToBook(file)}
-                        className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#1E40AF] transition-colors hover:bg-[#1E40AF]/10 dark:text-[#93C5FD] dark:hover:bg-[#3B82F6]/20 whitespace-nowrap"
+                        className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#142544] transition-colors hover:bg-[#F3EFE6] dark:text-[#D4B47C] dark:hover:bg-[#D4B47C]/12 whitespace-nowrap"
                       >
                         <BookPlus className="h-3.5 w-3.5" />
                         تحويل إلى كتاب
@@ -1049,7 +1116,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleDownloadStandaloneFile(file)}
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#5B6472] transition-colors hover:bg-[#F5F6F8] hover:text-[#171C26] dark:text-[#98A4B8] dark:hover:bg-[#1F2736] dark:hover:text-[#E8ECF3]"
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#5D6574] transition-colors hover:bg-[#F3EFE6] hover:text-[#141A24] dark:text-[#9FA8BA] dark:hover:bg-[#191F2C] dark:hover:text-[#F2EFE8]"
                         title="تنزيل"
                       >
                         <Download className="h-3.5 w-3.5" />
@@ -1057,7 +1124,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setDeletingFile(file)}
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#DC2626] transition-colors hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#B91C1C] transition-colors hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
                         title="حذف الملف"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1110,6 +1177,14 @@ export default function App() {
         confirmLabel="حذف نهائي"
         onConfirm={handleDeleteStandaloneFile}
         onCancel={() => setDeletingFile(null)}
+      />
+
+      <WriteOutsideModal
+        open={writeOutsideOpen}
+        isFullscreen={isFullscreen}
+        onEnterFullscreen={enterFullscreen}
+        onToggleFullscreen={toggleFullscreen}
+        onClose={() => setWriteOutsideOpen(false)}
       />
     </div>
   );

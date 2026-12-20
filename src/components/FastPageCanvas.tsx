@@ -14,16 +14,17 @@ import { getCachedImageSync, loadCachedImage } from '../lib/imageCache';
 import {
   detectTextDirection,
   drawActiveStrokeOverlay,
+  drawEraserCursor,
   drawPenSegmentFast,
   drawShape,
-  isPointNearStroke,
+  eraseStrokesAlongSegment,
   measureTextBoxHeight,
   renderFullPageToContext,
 } from '../lib/shapeRenderer';
 
 export interface PageSelectionState {
   pageId: string;
-  kind: 'shape' | 'text';
+  kind: 'shape' | 'text' | 'image';
   id: string;
 }
 
@@ -42,6 +43,7 @@ export interface FastPageCanvasProps {
   penSize: number;
   highlighterColor: string;
   highlighterSize: number;
+  eraserSize: number;
   selectedShapeType: ShapeType;
   shapeStrokeColor: string;
   shapeFillColor: string;
@@ -68,14 +70,19 @@ export interface FastPageCanvasProps {
   registerPageRef?: (pageId: string, el: HTMLDivElement | null) => void;
 }
 
+type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
+
 interface ActiveDrag {
   mode: 'draw-stroke' | 'erase' | 'draw-shape' | 'move' | 'resize';
   startX: number;
   startY: number;
+  lastX?: number;
+  lastY?: number;
   origX?: number;
   origY?: number;
   origW?: number;
   origH?: number;
+  corner?: ResizeCorner;
   target?: PageSelectionState;
   currentStroke?: CanvasStroke;
   draftShape?: CanvasShape;
@@ -89,25 +96,55 @@ function drawSelectionFrame(
   x: number,
   y: number,
   w: number,
-  h: number
+  h: number,
+  fourCorners = false
 ) {
   ctx.save();
-  ctx.strokeStyle = '#1E40AF';
-  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = fourCorners ? '#B08A4F' : '#142544';
+  ctx.lineWidth = fourCorners ? 2 : 1.6;
   ctx.setLineDash([5, 4]);
   ctx.strokeRect(x - 4, y - 4, w + 8, h + 8);
   ctx.setLineDash([]);
 
-  const hx = x - 4;
-  const hy = y + h + 4;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.strokeStyle = '#1E40AF';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.rect(hx - 6, hy - 6, 12, 12);
-  ctx.fill();
-  ctx.stroke();
+  const drawHandle = (hx: number, hy: number) => {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.strokeStyle = fourCorners ? '#142544' : '#B08A4F';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    if (fourCorners) {
+      ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+    } else {
+      ctx.rect(hx - 6, hy - 6, 12, 12);
+    }
+    ctx.fill();
+    ctx.stroke();
+  };
+
+  if (fourCorners) {
+    drawHandle(x - 4, y - 4);
+    drawHandle(x + w + 4, y - 4);
+    drawHandle(x - 4, y + h + 4);
+    drawHandle(x + w + 4, y + h + 4);
+  } else {
+    drawHandle(x - 4, y + h + 4);
+  }
   ctx.restore();
+}
+
+function hitCornerHandle(
+  px: number,
+  py: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): ResizeCorner | null {
+  const pad = 16;
+  if (Math.hypot(px - (x - 4), py - (y - 4)) <= pad) return 'nw';
+  if (Math.hypot(px - (x + w + 4), py - (y - 4)) <= pad) return 'ne';
+  if (Math.hypot(px - (x - 4), py - (y + h + 4)) <= pad) return 'sw';
+  if (Math.hypot(px - (x + w + 4), py - (y + h + 4)) <= pad) return 'se';
+  return null;
 }
 
 /**
@@ -131,6 +168,7 @@ export const FastPageCanvas = memo(function FastPageCanvas({
   penSize,
   highlighterColor,
   highlighterSize,
+  eraserSize,
   selectedShapeType,
   shapeStrokeColor,
   shapeFillColor,
@@ -161,8 +199,8 @@ export const FastPageCanvas = memo(function FastPageCanvas({
   const dragRef = useRef<ActiveDrag | null>(null);
   const rafMoveRef = useRef<number | null>(null);
 
-  // Lazy mount GPU canvas pixels when near viewport (first 3 pages start visible immediately!)
-  const [nearViewport, setNearViewport] = useState(!isContinuous || pageIndex < 3);
+  // Lazy mount GPU canvas pixels when near viewport (first 4 pages render immediately)
+  const [nearViewport, setNearViewport] = useState(!isContinuous || pageIndex < 4);
 
   const pageSelection = selection && selection.pageId === page.id ? selection : null;
   const pageEditingTextId = isActive ? editingTextId : null;
@@ -184,14 +222,13 @@ export const FastPageCanvas = memo(function FastPageCanvas({
       (entries) => {
         if (entries[0]?.isIntersecting) {
           setNearViewport(true);
-        } else if (pageIndex >= 3) {
-          // Only keep far-away pages unmounted if they have no active drag
+        } else if (pageIndex >= 4) {
           if (!dragRef.current && !isActive) {
             setNearViewport(false);
           }
         }
       },
-      { rootMargin: '900px 0px' }
+      { rootMargin: '1400px 0px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -206,14 +243,15 @@ export const FastPageCanvas = memo(function FastPageCanvas({
     }
   }, [pageEditingTextId]);
 
-  const dpr = Math.min(window.devicePixelRatio || 1, isContinuous ? 1.5 : 2);
+  // Uniform DPR cap in continuous mode avoids canvas resize/flash when tapping another page!
+  const dpr = Math.min(window.devicePixelRatio || 1, isContinuous ? 1.35 : 2);
 
   // Render committed base layer ONLY when page data / visibility changes
   const drawBase = useCallback(() => {
     if (!nearViewport) return;
     const canvas = baseCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
     const targetW = Math.round(page.width * dpr);
@@ -223,11 +261,14 @@ export const FastPageCanvas = memo(function FastPageCanvas({
       canvas.height = targetH;
     }
 
-    const paint = (bgEl?: HTMLImageElement | null, extraImgs?: Map<string, HTMLImageElement>) => {
+    let cancelled = false;
+    const paint = (bgEl?: HTMLImageElement | null) => {
+      if (cancelled) return;
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, page.width, page.height);
-      renderFullPageToContext(ctx, page, bgEl, extraImgs);
+      ctx.fillStyle = page.paperColor || '#FFFFFF';
+      ctx.fillRect(0, 0, page.width, page.height);
+      renderFullPageToContext(ctx, page, bgEl);
       ctx.restore();
     };
 
@@ -235,14 +276,12 @@ export const FastPageCanvas = memo(function FastPageCanvas({
     const cachedBg = bgSrc ? getCachedImageSync(bgSrc) : null;
     paint(cachedBg);
 
-    // Load missing background image asynchronously
     if (bgSrc && !cachedBg) {
       loadCachedImage(bgSrc)
         .then((img) => paint(img))
         .catch(() => {});
     }
 
-    // Load any missing inserted images asynchronously
     if (page.images && page.images.length > 0) {
       const missing = page.images.filter((im) => !im.hidden && !getCachedImageSync(im.dataUrl));
       if (missing.length > 0) {
@@ -251,11 +290,39 @@ export const FastPageCanvas = memo(function FastPageCanvas({
         });
       }
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [page, nearViewport, dpr]);
 
   useEffect(() => {
-    drawBase();
-  }, [drawBase]);
+    if (!nearViewport) return;
+    // Active page & first few pages paint immediately; far pages entering viewport paint during idle frame for 120fps scrolling
+    if (isActive || pageIndex < 3) {
+      return drawBase();
+    }
+    let cleanup: (() => void) | undefined;
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const run = () => {
+      cleanup = drawBase();
+    };
+    if (win.requestIdleCallback) {
+      idleId = win.requestIdleCallback(run, { timeout: 140 });
+    } else {
+      timerId = window.setTimeout(run, 16);
+    }
+    return () => {
+      if (idleId !== null && win.cancelIdleCallback) win.cancelIdleCallback(idleId);
+      if (timerId !== null) window.clearTimeout(timerId);
+      cleanup?.();
+    };
+  }, [drawBase, nearViewport, isActive, pageIndex]);
 
   // Render overlay layer (selection frame only — live ink draws directly in pointer handlers!)
   const drawOverlaySelection = useCallback(() => {
@@ -278,6 +345,9 @@ export const FastPageCanvas = memo(function FastPageCanvas({
       if (pageSelection.kind === 'shape') {
         const sh = page.shapes.find((s) => s.id === pageSelection.id && !s.hidden);
         if (sh) drawSelectionFrame(ctx, sh.x, sh.y, sh.w, sh.h);
+      } else if (pageSelection.kind === 'image') {
+        const im = (page.images || []).find((m) => m.id === pageSelection.id && !m.hidden);
+        if (im) drawSelectionFrame(ctx, im.x, im.y, im.w, im.h, true);
       } else {
         const tx = page.texts.find((t) => t.id === pageSelection.id && !t.hidden);
         if (tx) {
@@ -312,19 +382,25 @@ export const FastPageCanvas = memo(function FastPageCanvas({
   const hitTestSelection = (
     x: number,
     y: number
-  ): { target: PageSelectionState; isResize: boolean } | null => {
+  ): { target: PageSelectionState; isResize: boolean; corner?: ResizeCorner } | null => {
     const overlay = overlayCanvasRef.current;
     if (!overlay) return null;
     const ctx = overlay.getContext('2d')!;
 
     if (pageSelection) {
-      if (pageSelection.kind === 'shape') {
+      if (pageSelection.kind === 'image') {
+        const im = (page.images || []).find((m) => m.id === pageSelection.id && !m.hidden);
+        if (im) {
+          const c = hitCornerHandle(x, y, im.x, im.y, im.w, im.h);
+          if (c) return { target: pageSelection, isResize: true, corner: c };
+        }
+      } else if (pageSelection.kind === 'shape') {
         const sh = page.shapes.find((s) => s.id === pageSelection.id && !s.hidden);
         if (sh) {
           const hx = sh.x - 4;
           const hy = sh.y + sh.h + 4;
           if (Math.abs(x - hx) <= 14 && Math.abs(y - hy) <= 14) {
-            return { target: pageSelection, isResize: true };
+            return { target: pageSelection, isResize: true, corner: 'sw' };
           }
         }
       } else {
@@ -334,7 +410,7 @@ export const FastPageCanvas = memo(function FastPageCanvas({
           const hx = tx.x - 4;
           const hy = tx.y + h + 4;
           if (Math.abs(x - hx) <= 14 && Math.abs(y - hy) <= 14) {
-            return { target: pageSelection, isResize: true };
+            return { target: pageSelection, isResize: true, corner: 'sw' };
           }
         }
       }
@@ -357,7 +433,28 @@ export const FastPageCanvas = memo(function FastPageCanvas({
       }
     }
 
+    const imgs = page.images || [];
+    for (let i = imgs.length - 1; i >= 0; i--) {
+      const im = imgs[i];
+      if (im.hidden) continue;
+      if (x >= im.x && x <= im.x + im.w && y >= im.y && y <= im.y + im.h) {
+        return { target: { pageId: page.id, kind: 'image', id: im.id }, isResize: false };
+      }
+    }
+
     return null;
+  };
+
+  const paintEraserRing = (x: number, y: number) => {
+    const overlay = overlayCanvasRef.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, page.width, page.height);
+    drawEraserCursor(ctx, x, y, eraserSize);
+    ctx.restore();
   };
 
   const clearOverlay = () => {
@@ -441,20 +538,22 @@ export const FastPageCanvas = memo(function FastPageCanvas({
     }
 
     if (tool === 'eraser') {
-      const remaining = page.strokes.filter((s) => !isPointNearStroke(x, y, s, 16));
-      const erased = remaining.length !== page.strokes.length;
-      const livePage = erased ? { ...page, strokes: remaining, updatedAt: Date.now() } : page;
+      const res = eraseStrokesAlongSegment(page.strokes, x, y, x, y, eraserSize);
+      const livePage = res.changed ? { ...page, strokes: res.strokes, updatedAt: Date.now() } : page;
       dragRef.current = {
         mode: 'erase',
         startX: x,
         startY: y,
-        erasedAny: erased,
+        lastX: x,
+        lastY: y,
+        erasedAny: res.changed,
         snapshotBefore: page,
         livePage,
       };
-      if (erased) {
+      if (res.changed) {
         onCommitPage(livePage, false);
       }
+      paintEraserRing(x, y);
       return;
     }
 
@@ -542,6 +641,22 @@ export const FastPageCanvas = memo(function FastPageCanvas({
           snapshotBefore: page,
           livePage: page,
         };
+      } else if (hit.target.kind === 'image') {
+        const im = (page.images || []).find((m) => m.id === hit.target.id);
+        if (!im) return;
+        dragRef.current = {
+          mode: hit.isResize ? 'resize' : 'move',
+          startX: x,
+          startY: y,
+          origX: im.x,
+          origY: im.y,
+          origW: im.w,
+          origH: im.h,
+          corner: hit.corner,
+          target: hit.target,
+          snapshotBefore: page,
+          livePage: page,
+        };
       } else {
         const tx = page.texts.find((t) => t.id === hit.target.id);
         if (!tx) return;
@@ -563,7 +678,13 @@ export const FastPageCanvas = memo(function FastPageCanvas({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      if (tool === 'eraser') {
+        const { x, y } = getCoords(e);
+        paintEraserRing(x, y);
+      }
+      return;
+    }
 
     // Cancel active stroke immediately if second finger touches screen
     if (isMultiTouchActive(e)) {
@@ -599,12 +720,24 @@ export const FastPageCanvas = memo(function FastPageCanvas({
     }
 
     if (drag.mode === 'erase') {
-      const remaining = drag.livePage.strokes.filter((s) => !isPointNearStroke(x, y, s, 18));
-      if (remaining.length !== drag.livePage.strokes.length) {
+      const prevX = drag.lastX ?? x;
+      const prevY = drag.lastY ?? y;
+      drag.lastX = x;
+      drag.lastY = y;
+      const res = eraseStrokesAlongSegment(
+        drag.livePage.strokes,
+        prevX,
+        prevY,
+        x,
+        y,
+        eraserSize
+      );
+      if (res.changed) {
         drag.erasedAny = true;
-        drag.livePage = { ...drag.livePage, strokes: remaining, updatedAt: Date.now() };
+        drag.livePage = { ...drag.livePage, strokes: res.strokes, updatedAt: Date.now() };
         onCommitPage(drag.livePage, false);
       }
+      paintEraserRing(x, y);
       return;
     }
 
@@ -655,6 +788,16 @@ export const FastPageCanvas = memo(function FastPageCanvas({
             ),
             updatedAt: Date.now(),
           };
+        } else if (drag.target.kind === 'image') {
+          updated = {
+            ...drag.livePage,
+            images: (drag.livePage.images || []).map((im) =>
+              im.id === drag.target!.id
+                ? { ...im, x: (drag.origX || 0) + dx, y: (drag.origY || 0) + dy }
+                : im
+            ),
+            updatedAt: Date.now(),
+          };
         } else {
           updated = {
             ...drag.livePage,
@@ -680,6 +823,43 @@ export const FastPageCanvas = memo(function FastPageCanvas({
             ...drag.livePage,
             shapes: drag.livePage.shapes.map((s) =>
               s.id === drag.target!.id ? { ...s, x: origRight - newW, w: newW, h: newH } : s
+            ),
+            updatedAt: Date.now(),
+          };
+        } else if (drag.target.kind === 'image') {
+          const ox = drag.origX || 0;
+          const oy = drag.origY || 0;
+          const ow = drag.origW || 120;
+          const oh = drag.origH || 120;
+          const aspect = ow / Math.max(1, oh);
+          const corner = drag.corner || 'se';
+          let nx = ox;
+          let ny = oy;
+          let nw = ow;
+          let nh = oh;
+
+          if (corner === 'se') {
+            nw = Math.max(36, ow + dx);
+            nh = e.shiftKey ? Math.max(36, oh + dy) : Math.max(36, nw / aspect);
+          } else if (corner === 'sw') {
+            nw = Math.max(36, ow - dx);
+            nh = e.shiftKey ? Math.max(36, oh + dy) : Math.max(36, nw / aspect);
+            nx = ox + ow - nw;
+          } else if (corner === 'ne') {
+            nw = Math.max(36, ow + dx);
+            nh = e.shiftKey ? Math.max(36, oh - dy) : Math.max(36, nw / aspect);
+            ny = oy + oh - nh;
+          } else {
+            nw = Math.max(36, ow - dx);
+            nh = e.shiftKey ? Math.max(36, oh - dy) : Math.max(36, nw / aspect);
+            nx = ox + ow - nw;
+            ny = oy + oh - nh;
+          }
+
+          updated = {
+            ...drag.livePage,
+            images: (drag.livePage.images || []).map((im) =>
+              im.id === drag.target!.id ? { ...im, x: nx, y: ny, w: nw, h: nh } : im
             ),
             updatedAt: Date.now(),
           };
@@ -795,7 +975,12 @@ export const FastPageCanvas = memo(function FastPageCanvas({
         registerPageRef?.(page.id, el);
       }}
       data-pan-backdrop="true"
-      className="flex flex-col items-center gap-1.5 scroll-mt-6"
+      className={`flex flex-col items-center gap-1.5 scroll-mt-6 ${isContinuous ? 'fast-page-slot' : ''}`}
+      style={
+        isContinuous
+          ? { containIntrinsicSize: `${scaledW}px ${scaledH + 26}px` }
+          : undefined
+      }
     >
       {isContinuous && (
         <div
@@ -806,8 +991,8 @@ export const FastPageCanvas = memo(function FastPageCanvas({
           <span
             className={`tabular-nums ${
               isActive
-                ? 'text-[#1E40AF] dark:text-[#60A5FA]'
-                : 'text-[#5B6472] dark:text-[#98A4B8]'
+                ? 'text-[#142544] dark:text-[#D4B47C]'
+                : 'text-[#626975] dark:text-[#949EAE]'
             }`}
           >
             صفحة {pageIndex + 1} من {totalPages}
@@ -817,11 +1002,11 @@ export const FastPageCanvas = memo(function FastPageCanvas({
       )}
 
       <div
-        className={`relative shrink-0 paper-shadow bg-white transition-shadow ${
+        className={`relative shrink-0 paper-shadow bg-white ${
           isContinuous
             ? isActive
-              ? 'ring-2 ring-[#1E40AF]/55 dark:ring-[#60A5FA]/65'
-              : 'ring-1 ring-black/5 dark:ring-white/10'
+              ? 'ring-2 ring-[#B08A4F]/70 dark:ring-[#D4B47C]/70'
+              : 'ring-1 ring-[#E4DDD0] dark:ring-[#252C3B]'
             : ''
         }`}
         style={{ width: scaledW, height: scaledH, backgroundColor: page.paperColor || '#FFFFFF' }}
@@ -838,12 +1023,17 @@ export const FastPageCanvas = memo(function FastPageCanvas({
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
+              onPointerLeave={() => {
+                if (!dragRef.current && tool === 'eraser') clearOverlay();
+              }}
               onDoubleClick={handleDoubleClick}
-              className={`absolute inset-0 block h-full w-full touch-none ${cursorClass}`}
+              className={`absolute inset-0 block h-full w-full touch-none ${
+                tool === 'eraser' ? 'cursor-none' : cursorClass
+              }`}
             />
           </>
         ) : (
-          <div className="flex h-full w-full items-center justify-center text-xs text-[#94A3B8]">
+          <div className="flex h-full w-full items-center justify-center text-xs text-[#949EAE]">
             صفحة {pageIndex + 1}
           </div>
         )}

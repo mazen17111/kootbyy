@@ -901,6 +901,228 @@ function distToSegmentSq(
   return (px - projX) ** 2 + (py - projY) ** 2;
 }
 
+let eraseSeq = 0;
+
+/**
+ * True partial eraser: removes ONLY the exact portions of pen/highlighter strokes
+ * swept by the eraser circle between (x1, y1) and (x2, y2), splitting strokes cleanly
+ * so untouched segments remain sharp and vector-crisp for undo/redo and PDF export.
+ */
+export function eraseStrokesAlongSegment(
+  strokes: CanvasStroke[],
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  radius: number
+): { strokes: CanvasStroke[]; changed: boolean } {
+  if (strokes.length === 0) return { strokes, changed: false };
+
+  const minEx = Math.min(x1, x2);
+  const maxEx = Math.max(x1, x2);
+  const minEy = Math.min(y1, y2);
+  const maxEy = Math.max(y1, y2);
+
+  let changed = false;
+  const out: CanvasStroke[] = [];
+
+  for (let si = 0; si < strokes.length; si++) {
+    const stroke = strokes[si];
+    const pts = stroke.points;
+    if (pts.length === 0) {
+      changed = true;
+      continue;
+    }
+
+    const r = Math.max(4, radius + (stroke.tool === 'highlighter' ? stroke.size * 0.12 : stroke.size * 0.25));
+    const rSq = r * r;
+
+    // Fast bounding-box rejection
+    let sMinX = pts[0].x;
+    let sMaxX = pts[0].x;
+    let sMinY = pts[0].y;
+    let sMaxY = pts[0].y;
+    for (let i = 1; i < pts.length; i++) {
+      const px = pts[i].x;
+      const py = pts[i].y;
+      if (px < sMinX) sMinX = px;
+      if (px > sMaxX) sMaxX = px;
+      if (py < sMinY) sMinY = py;
+      if (py > sMaxY) sMaxY = py;
+    }
+    if (
+      sMaxX < minEx - r ||
+      sMinX > maxEx + r ||
+      sMaxY < minEy - r ||
+      sMinY > maxEy + r
+    ) {
+      out.push(stroke);
+      continue;
+    }
+
+    // Single dot stroke
+    if (pts.length === 1) {
+      if (distToSegmentSq(pts[0].x, pts[0].y, x1, y1, x2, y2) <= rSq) {
+        changed = true;
+      } else {
+        out.push(stroke);
+      }
+      continue;
+    }
+
+    // Check if any point or segment even comes close to the eraser capsule
+    let touches = false;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (distToSegmentSq(p.x, p.y, x1, y1, x2, y2) <= rSq) {
+        touches = true;
+        break;
+      }
+      if (i > 0) {
+        const prev = pts[i - 1];
+        if (segmentDistSq(prev.x, prev.y, p.x, p.y, x1, y1, x2, y2) <= rSq) {
+          touches = true;
+          break;
+        }
+      }
+    }
+
+    if (!touches) {
+      out.push(stroke);
+      continue;
+    }
+
+    // Subdivide only segments near the eraser capsule and drop points strictly inside it
+    const pieces: { x: number; y: number }[][] = [];
+    let current: { x: number; y: number }[] = [];
+
+    const firstInside = distToSegmentSq(pts[0].x, pts[0].y, x1, y1, x2, y2) <= rSq;
+    if (!firstInside) {
+      current.push({ x: pts[0].x, y: pts[0].y });
+    }
+
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const nearSeg = segmentDistSq(a.x, a.y, b.x, b.y, x1, y1, x2, y2) <= rSq;
+
+      if (!nearSeg) {
+        if (current.length === 0) current.push({ x: a.x, y: a.y });
+        current.push({ x: b.x, y: b.y });
+        continue;
+      }
+
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const steps = Math.max(2, Math.min(48, Math.ceil(segLen / 2.2)));
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const sx = a.x + (b.x - a.x) * t;
+        const sy = a.y + (b.y - a.y) * t;
+        const inside = distToSegmentSq(sx, sy, x1, y1, x2, y2) <= rSq;
+        if (inside) {
+          if (current.length > 0) {
+            pieces.push(current);
+            current = [];
+          }
+        } else {
+          const last = current[current.length - 1];
+          if (!last || Math.hypot(sx - last.x, sy - last.y) >= 0.8) {
+            current.push({ x: sx, y: sy });
+          }
+        }
+      }
+    }
+
+    if (current.length > 0) {
+      pieces.push(current);
+    }
+
+    changed = true;
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const piece = pieces[pi];
+      if (piece.length === 0) continue;
+      // Drop dust-sized 1px remnants created by slicing through the edge of a stroke
+      if (piece.length === 1) continue;
+      out.push({
+        id: pi === 0 ? stroke.id : `${stroke.id}_e${++eraseSeq}`,
+        tool: stroke.tool,
+        color: stroke.color,
+        size: stroke.size,
+        opacity: stroke.opacity,
+        points: piece,
+      });
+    }
+  }
+
+  return { strokes: changed ? out : strokes, changed };
+}
+
+/**
+ * Shortest squared distance between segment AB and segment CD.
+ */
+function segmentDistSq(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): number {
+  if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+  return Math.min(
+    distToSegmentSq(ax, ay, cx, cy, dx, dy),
+    distToSegmentSq(bx, by, cx, cy, dx, dy),
+    distToSegmentSq(cx, cy, ax, ay, bx, by),
+    distToSegmentSq(dx, dy, ax, ay, bx, by)
+  );
+}
+
+function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): boolean {
+  const ccw = (p1x: number, p1y: number, p2x: number, p2y: number, p3x: number, p3y: number) =>
+    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+  return (
+    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
+  );
+}
+
+/**
+ * Draws a crisp double-ring eraser preview circle so users see the exact erase radius.
+ */
+export function drawEraserCursor(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number
+) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.fill();
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = 'rgba(20, 37, 68, 0.85)';
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(x, y, Math.max(1, radius - 1.5), 0, Math.PI * 2);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.stroke();
+  ctx.restore();
+}
+
 export function renderFullPageToContext(
   ctx: CanvasRenderingContext2D,
   page: BookPage,
