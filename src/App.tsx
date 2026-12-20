@@ -17,6 +17,7 @@ import type { AppSettings, Book, BookPage, StandaloneFile } from './types/book';
 import { BOOK_COLORS, DEFAULT_PAGE_HEIGHT, DEFAULT_PAGE_WIDTH } from './lib/constants';
 import {
   deleteBookById,
+  deleteRawPdf,
   deleteStandaloneFileById,
   formatArabicDate,
   formatFileSize,
@@ -24,13 +25,15 @@ import {
   generateId,
   getAllBooks,
   getAllStandaloneFiles,
+  getRawPdf,
   hasSeededLibrary,
   markLibrarySeeded,
   saveBook,
   saveStandaloneFile,
 } from './lib/db';
+import { prewarmImageCache } from './lib/imageCache';
 import {
-  importPdfAsPages,
+  fastImportPdfProgressive,
   readFileAsDataUrl,
   readImageDimensions,
 } from './lib/pdfService';
@@ -160,7 +163,11 @@ export default function App() {
   );
 
   const saveTimerRef = useRef<number | null>(null);
+  const fileSaveTimerRef = useRef<number | null>(null);
   const pendingBookRef = useRef<Book | null>(null);
+  const pendingFileRef = useRef<StandaloneFile | null>(null);
+  const standaloneFilesRef = useRef<StandaloneFile[]>(standaloneFiles);
+  standaloneFilesRef.current = standaloneFiles;
 
   useEffect(() => {
     return () => {
@@ -168,6 +175,12 @@ export default function App() {
         window.clearTimeout(saveTimerRef.current);
         if (pendingBookRef.current) {
           saveBook(pendingBookRef.current).catch(() => {});
+        }
+      }
+      if (fileSaveTimerRef.current !== null) {
+        window.clearTimeout(fileSaveTimerRef.current);
+        if (pendingFileRef.current) {
+          saveStandaloneFile(pendingFileRef.current).catch(() => {});
         }
       }
     };
@@ -185,7 +198,7 @@ export default function App() {
         pendingBookRef.current = null;
       }
       saveTimerRef.current = null;
-    }, 350);
+    }, 600);
   };
 
   const handleSaveBookModal = async (data: {
@@ -284,14 +297,27 @@ export default function App() {
     return standaloneFiles.filter((f) => f.name.toLowerCase().includes(q));
   }, [standaloneFiles, searchQuery]);
 
+  const scheduleStandaloneFileSave = (file: StandaloneFile) => {
+    pendingFileRef.current = file;
+    if (fileSaveTimerRef.current !== null) {
+      window.clearTimeout(fileSaveTimerRef.current);
+    }
+    fileSaveTimerRef.current = window.setTimeout(() => {
+      if (pendingFileRef.current) {
+        saveStandaloneFile(pendingFileRef.current).catch(() => {});
+        pendingFileRef.current = null;
+      }
+      fileSaveTimerRef.current = null;
+    }, 600);
+  };
+
   const handleUploadStandaloneFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
-    setUploadingStatus('جارٍ رفع الملف...');
+    setUploadingStatus('جارٍ فتح الملف بسرعة...');
     try {
-      const created: StandaloneFile[] = [];
-      let firstEditableId: string | null = null;
+      const openImmediately = files.length === 1;
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -301,47 +327,113 @@ export default function App() {
         const now = Date.now();
 
         if (isPdf) {
-          setUploadingStatus(`جارٍ تجهيز صفحات PDF (${file.name})...`);
-          const dataUrl = await readFileAsDataUrl(file);
-          let pages: BookPage[] | undefined;
+          const fileId = generateId('file');
+          let rawPdfIdRef: string | undefined;
+
           try {
-            const rendered = await importPdfAsPages(file, (curr, total) => {
-              setUploadingStatus(`جارٍ تحويل صفحة ${curr} من ${total}...`);
+            await fastImportPdfProgressive(file, {
+              onFirstPage: (first, totalPages, rawPdfId) => {
+                rawPdfIdRef = rawPdfId;
+                prewarmImageCache(first.dataUrl);
+                const firstPage: BookPage = {
+                  id: generateId('pg'),
+                  title: first.name,
+                  template: 'blank',
+                  paperColor: '#FFFFFF',
+                  width: first.width,
+                  height: first.height,
+                  backgroundImage: first.dataUrl,
+                  backgroundImageName: first.name,
+                  sourceType: 'pdf',
+                  rawPdfId,
+                  pdfPageIndex: first.pdfPageIndex,
+                  strokes: [],
+                  shapes: [],
+                  texts: [],
+                  updatedAt: Date.now(),
+                };
+                const item: StandaloneFile = {
+                  id: fileId,
+                  name: file.name,
+                  mimeType: 'application/pdf',
+                  size: file.size,
+                  dataUrl: '', // Raw binary lives in raw_pdfs IndexedDB store!
+                  kind: 'pdf',
+                  pages: [firstPage],
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                setStandaloneFiles((prev) => [item, ...prev]);
+                saveStandaloneFile(item).catch(() => {});
+                if (openImmediately && i === 0) {
+                  setActiveFileId(fileId);
+                }
+                if (totalPages > 1) {
+                  setUploadingStatus(`جارٍ تجهيز الصفحات (1 من ${totalPages})...`);
+                }
+              },
+              onBatch: (batch, done, totalPages) => {
+                const newPages: BookPage[] = batch.map((r) => {
+                  prewarmImageCache(r.dataUrl);
+                  return {
+                    id: generateId('pg'),
+                    title: r.name,
+                    template: 'blank',
+                    paperColor: '#FFFFFF',
+                    width: r.width,
+                    height: r.height,
+                    backgroundImage: r.dataUrl,
+                    backgroundImageName: r.name,
+                    sourceType: 'pdf',
+                    rawPdfId: r.rawPdfId,
+                    pdfPageIndex: r.pdfPageIndex,
+                    strokes: [],
+                    shapes: [],
+                    texts: [],
+                    updatedAt: Date.now(),
+                  };
+                });
+                // Functional merge preserves any strokes/texts already added to earlier pages!
+                setStandaloneFiles((prev) =>
+                  prev.map((f) => {
+                    if (f.id !== fileId) return f;
+                    const updated: StandaloneFile = {
+                      ...f,
+                      pages: [...(f.pages || []), ...newPages],
+                      updatedAt: Date.now(),
+                    };
+                    if (done >= totalPages) {
+                      saveStandaloneFile(updated).catch(() => {});
+                    } else {
+                      scheduleStandaloneFileSave(updated);
+                    }
+                    return updated;
+                  })
+                );
+                setUploadingStatus(`جارٍ تجهيز الصفحات (${done} من ${totalPages})...`);
+              },
             });
-            pages = rendered.map((r) => ({
-              id: generateId('pg'),
-              title: r.name,
-              template: 'blank',
-              paperColor: '#FFFFFF',
-              width: r.width,
-              height: r.height,
-              backgroundImage: r.dataUrl,
-              backgroundImageName: r.name,
-              sourceType: 'pdf',
-              strokes: [],
-              shapes: [],
-              texts: [],
-              updatedAt: now,
-            }));
           } catch {
-            pages = undefined;
+            // Fallback: keep file record downloadable if PDF couldn't be rendered
+            const fallbackDataUrl = await readFileAsDataUrl(file).catch(() => '');
+            const item: StandaloneFile = {
+              id: fileId,
+              name: file.name,
+              mimeType: 'application/pdf',
+              size: file.size,
+              dataUrl: fallbackDataUrl,
+              kind: 'pdf',
+              createdAt: now,
+              updatedAt: now,
+            };
+            if (!rawPdfIdRef) {
+              setStandaloneFiles((prev) => [item, ...prev]);
+              await saveStandaloneFile(item).catch(() => {});
+            }
           }
-          const item: StandaloneFile = {
-            id: generateId('file'),
-            name: file.name,
-            mimeType: 'application/pdf',
-            size: file.size,
-            dataUrl,
-            kind: 'pdf',
-            pages,
-            createdAt: now,
-            updatedAt: now,
-          };
-          await saveStandaloneFile(item).catch(() => {});
-          created.push(item);
-          if (pages && !firstEditableId) firstEditableId = item.id;
         } else if (isImage) {
           const dataUrl = await readFileAsDataUrl(file);
+          prewarmImageCache(dataUrl);
           const dims = await readImageDimensions(dataUrl);
           const page: BookPage = {
             id: generateId('pg'),
@@ -369,9 +461,11 @@ export default function App() {
             createdAt: now,
             updatedAt: now,
           };
+          setStandaloneFiles((prev) => [item, ...prev]);
           await saveStandaloneFile(item).catch(() => {});
-          created.push(item);
-          if (!firstEditableId) firstEditableId = item.id;
+          if (openImmediately && i === 0) {
+            setActiveFileId(item.id);
+          }
         } else {
           const dataUrl = await readFileAsDataUrl(file);
           const item: StandaloneFile = {
@@ -384,15 +478,9 @@ export default function App() {
             createdAt: now,
             updatedAt: now,
           };
+          setStandaloneFiles((prev) => [item, ...prev]);
           await saveStandaloneFile(item).catch(() => {});
-          created.push(item);
         }
-      }
-
-      setStandaloneFiles((prev) => [...created, ...prev]);
-      // If user uploaded a single editable image/PDF, open it immediately!
-      if (files.length === 1 && firstEditableId) {
-        setActiveFileId(firstEditableId);
       }
     } finally {
       setUploadingStatus(null);
@@ -401,20 +489,16 @@ export default function App() {
   };
 
   const handleUpdateStandaloneFilePages = (updatedVirtualBook: Book) => {
-    if (!activeFile) return;
+    const fileId = updatedVirtualBook.id;
+    const latest = standaloneFilesRef.current.find((f) => f.id === fileId);
+    if (!latest) return;
     const updatedFile: StandaloneFile = {
-      ...activeFile,
+      ...latest,
       pages: updatedVirtualBook.pages,
       updatedAt: Date.now(),
     };
-    setStandaloneFiles((prev) => prev.map((f) => (f.id === updatedFile.id ? updatedFile : f)));
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-    }
-    saveTimerRef.current = window.setTimeout(() => {
-      saveStandaloneFile(updatedFile).catch(() => {});
-      saveTimerRef.current = null;
-    }, 350);
+    setStandaloneFiles((prev) => prev.map((f) => (f.id === fileId ? updatedFile : f)));
+    scheduleStandaloneFileSave(updatedFile);
   };
 
   const handleConvertFileToBook = async (file: StandaloneFile) => {
@@ -473,19 +557,58 @@ export default function App() {
   const handleDeleteStandaloneFile = async () => {
     if (!deletingFile) return;
     const id = deletingFile.id;
+    const rawPdfIds = new Set(
+      (deletingFile.pages || []).map((p) => p.rawPdfId).filter((v): v is string => Boolean(v))
+    );
     setStandaloneFiles((prev) => prev.filter((f) => f.id !== id));
     if (activeFileId === id) setActiveFileId(null);
     setDeletingFile(null);
     await deleteStandaloneFileById(id).catch(() => {});
+    rawPdfIds.forEach((rid) => {
+      deleteRawPdf(rid).catch(() => {});
+    });
   };
 
-  const handleDownloadStandaloneFile = (file: StandaloneFile) => {
-    const a = document.createElement('a');
-    a.href = file.dataUrl;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+  const handleDownloadStandaloneFile = async (file: StandaloneFile) => {
+    if (file.dataUrl) {
+      const a = document.createElement('a');
+      a.href = file.dataUrl;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+
+    const rawPdfId = file.pages?.find((p) => p.rawPdfId)?.rawPdfId;
+    if (rawPdfId) {
+      const rec = await getRawPdf(rawPdfId).catch(() => null);
+      if (rec?.data) {
+        const blob = new Blob([rec.data], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+      }
+    }
+
+    if (file.pages && file.pages.length > 0) {
+      setExportingBook({
+        id: file.id,
+        title: file.name.replace(/\.[^/.]+$/, ''),
+        color: BOOK_COLORS[1].hex,
+        useFirstImageAsCover: false,
+        pages: file.pages,
+        attachments: [],
+        createdAt: file.createdAt,
+        updatedAt: file.updatedAt,
+      });
+    }
   };
 
   const handleLibraryDrop = (e: React.DragEvent) => {
@@ -552,6 +675,13 @@ export default function App() {
           onExportPdf={() => setExportingBook(activeFileAsBook)}
           onOpenSettings={() => setSettingsOpen(true)}
         />
+
+        {uploadingStatus && (
+          <div className="fixed bottom-6 left-6 z-40 flex items-center gap-2.5 rounded-xl border border-[#E2E5EA] bg-white px-4 py-2.5 text-xs font-medium text-[#171C26] shadow-xl dark:border-[#263042] dark:bg-[#161C27] dark:text-[#E8ECF3]">
+            <Loader2 className="h-4 w-4 animate-spin text-[#1E40AF] dark:text-[#60A5FA]" />
+            <span>{uploadingStatus}</span>
+          </div>
+        )}
 
         <ExportPdfModal
           book={exportingBook}

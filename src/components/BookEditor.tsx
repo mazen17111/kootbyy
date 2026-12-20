@@ -31,6 +31,7 @@ import {
   Settings,
   Settings2,
   Shapes,
+  Sparkles,
   Star,
   Trash2,
   Type,
@@ -44,7 +45,6 @@ import type {
   BookAttachment,
   BookPage,
   CanvasShape,
-  CanvasStroke,
   CanvasText,
   LineStyle,
   PageTemplate,
@@ -63,23 +63,19 @@ import {
   SHAPES_CATALOG,
 } from '../lib/constants';
 import { generateId } from '../lib/db';
+import { prewarmImageCache } from '../lib/imageCache';
 import {
-  importPdfAsPages,
+  fastImportPdfProgressive,
   readFileAsDataUrl,
   readImageDimensions,
 } from '../lib/pdfService';
-import {
-  drawShape,
-  getShapePreviewSVG,
-  isPointNearStroke,
-  measureTextBoxHeight,
-  renderFullPageToContext,
-} from '../lib/shapeRenderer';
+import { getShapePreviewSVG } from '../lib/shapeRenderer';
 import { AttachmentsDrawer } from './AttachmentsDrawer';
 import { ConfirmModal } from './ConfirmModal';
+import { FastPageCanvas, type PageSelectionState } from './FastPageCanvas';
 import { PageThumbnail } from './PageThumbnail';
+import { PdfElementEditorModal } from './PdfElementEditorModal';
 import { ShapePickerMenu } from './ShapePickerMenu';
-import { StaticPageCanvas } from './StaticPageCanvas';
 
 interface BookEditorProps {
   book: Book;
@@ -91,26 +87,6 @@ interface BookEditorProps {
   onEditBookMeta: () => void;
   onExportPdf: () => void;
   onOpenSettings: () => void;
-}
-
-interface SelectionState {
-  kind: 'shape' | 'text';
-  id: string;
-}
-
-interface DragState {
-  mode: 'draw-stroke' | 'erase' | 'draw-shape' | 'move' | 'resize';
-  startX: number;
-  startY: number;
-  origX?: number;
-  origY?: number;
-  origW?: number;
-  origH?: number;
-  target?: SelectionState;
-  currentStroke?: CanvasStroke;
-  draftShape?: CanvasShape;
-  erasedAny?: boolean;
-  snapshotBefore?: BookPage;
 }
 
 export function BookEditor({
@@ -153,8 +129,9 @@ export function BookEditor({
   const [textBgColor, setTextBgColor] = useState('transparent');
 
   // Selection & Inline text edit
-  const [selection, setSelection] = useState<SelectionState | null>(null);
+  const [selection, setSelection] = useState<PageSelectionState | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [pdfEditorOpen, setPdfEditorOpen] = useState(false);
   const [zoom, setZoom] = useState(0.88);
   const [importingStatus, setImportingStatus] = useState<string | null>(null);
   const [deletePageConfirm, setDeletePageConfirm] = useState<string | null>(null);
@@ -165,23 +142,22 @@ export function BookEditor({
   const [historyMap, setHistoryMap] = useState<Record<string, BookPage[]>>({});
   const [futureMap, setFutureMap] = useState<Record<string, BookPage[]>>({});
 
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const pageElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
-  const dragRef = useRef<DragState | null>(null);
   const imageUploadRef = useRef<HTMLInputElement>(null);
   const pdfUploadRef = useRef<HTMLInputElement>(null);
   const shapeMenuRef = useRef<HTMLDivElement>(null);
   const addPageMenuRef = useRef<HTMLDivElement>(null);
   const pageSettingsRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
+  const bookRef = useRef(book);
+  bookRef.current = book;
+  const onUpdateBookRef = useRef(onUpdateBook);
+  onUpdateBookRef.current = onUpdateBook;
 
   // Multi-touch pinch-to-zoom & drag-to-pan refs
   const touchPointsRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const panMovedRef = useRef(false);
   const pinchStateRef = useRef<{
     startDist: number;
     startZoom: number;
@@ -280,15 +256,7 @@ export function BookEditor({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // Focus inline textarea when editing starts
-  useEffect(() => {
-    if (editingTextId && textareaRef.current) {
-      textareaRef.current.focus();
-      const len = textareaRef.current.value.length;
-      textareaRef.current.setSelectionRange(len, len);
-    }
-  }, [editingTextId]);
-
+  // Stable ref-backed callbacks so memoized FastPageCanvas instances never re-render needlessly
   const commitPageChange = useCallback(
     (nextPage: BookPage, recordHistory = true, previousSnapshot?: BookPage) => {
       if (recordHistory && previousSnapshot) {
@@ -298,15 +266,58 @@ export function BookEditor({
         });
         setFutureMap((prev) => ({ ...prev, [nextPage.id]: [] }));
       }
+      const currentBook = bookRef.current;
       const nextBook: Book = {
-        ...book,
+        ...currentBook,
         updatedAt: Date.now(),
-        pages: book.pages.map((p) => (p.id === nextPage.id ? nextPage : p)),
+        pages: currentBook.pages.map((p) => (p.id === nextPage.id ? nextPage : p)),
       };
-      onUpdateBook(nextBook);
+      bookRef.current = nextBook;
+      onUpdateBookRef.current(nextBook);
     },
-    [book, onUpdateBook]
+    []
   );
+
+  const handleRecordHistorySnapshot = useCallback((pageId: string, snapshot: BookPage) => {
+    setHistoryMap((prev) => {
+      const stack = prev[pageId] || [];
+      return { ...prev, [pageId]: [...stack.slice(-29), snapshot] };
+    });
+    setFutureMap((prev) => ({ ...prev, [pageId]: [] }));
+  }, []);
+
+  const handleActivatePage = useCallback((pageId: string) => {
+    setActivePageId(pageId);
+    setShapeMenuOpen(false);
+    setAddPageMenuOpen(false);
+    setPageSettingsOpen(false);
+  }, []);
+
+  const handleSelectItem = useCallback((sel: PageSelectionState | null) => {
+    setSelection(sel);
+  }, []);
+
+  const handleStartEditText = useCallback((pageId: string, textId: string | null) => {
+    if (textId) setActivePageId(pageId);
+    setEditingTextId(textId);
+  }, []);
+
+  const handleAfterShapeInserted = useCallback((pageId: string, shapeId: string) => {
+    setActivePageId(pageId);
+    setSelection({ pageId, kind: 'shape', id: shapeId });
+    setTool('select');
+  }, []);
+
+  const registerPageRef = useCallback((pageId: string, el: HTMLDivElement | null) => {
+    if (el) pageElRefs.current.set(pageId, el);
+    else pageElRefs.current.delete(pageId);
+  }, []);
+
+  const isMultiTouchActive = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== 'touch') return false;
+    touchPointsRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    return touchPointsRef.current.size >= 2;
+  }, []);
 
   const handleUndo = useCallback(() => {
     if (!activePage) return;
@@ -347,13 +358,15 @@ export function BookEditor({
   }, [activePage, book, futureMap, onUpdateBook]);
 
   const deleteSelected = useCallback(() => {
-    if (!activePage || !selection) return;
-    const snapshot = activePage;
+    if (!selection) return;
+    const targetPage = bookRef.current.pages.find((p) => p.id === selection.pageId);
+    if (!targetPage) return;
+    const snapshot = targetPage;
     if (selection.kind === 'shape') {
       commitPageChange(
         {
-          ...activePage,
-          shapes: activePage.shapes.filter((s) => s.id !== selection.id),
+          ...targetPage,
+          shapes: targetPage.shapes.filter((s) => s.id !== selection.id),
           updatedAt: Date.now(),
         },
         true,
@@ -362,8 +375,8 @@ export function BookEditor({
     } else {
       commitPageChange(
         {
-          ...activePage,
-          texts: activePage.texts.filter((t) => t.id !== selection.id),
+          ...targetPage,
+          texts: targetPage.texts.filter((t) => t.id !== selection.id),
           updatedAt: Date.now(),
         },
         true,
@@ -372,7 +385,7 @@ export function BookEditor({
     }
     setSelection(null);
     setEditingTextId(null);
-  }, [activePage, selection, commitPageChange]);
+  }, [selection, commitPageChange]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -434,166 +447,9 @@ export function BookEditor({
     };
   }, [handleUndo, handleRedo, selection, deleteSelected]);
 
-  // Render active canvas (including draft stroke/shape and selection box)
-  const renderCanvas = useCallback(
-    (draftStroke?: CanvasStroke, draftShape?: CanvasShape) => {
-      const canvas = canvasRef.current;
-      if (!canvas || !activePage) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.round(activePage.width * dpr);
-      const targetH = Math.round(activePage.height * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-
-      ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, activePage.width, activePage.height);
-
-      let bgImg: HTMLImageElement | null = null;
-      if (activePage.backgroundImage) {
-        const cached = imageCacheRef.current.get(activePage.backgroundImage);
-        if (cached && cached.complete) {
-          bgImg = cached;
-        } else {
-          const img = new Image();
-          img.crossOrigin = 'anonymous';
-          img.onload = () => {
-            imageCacheRef.current.set(activePage.backgroundImage!, img);
-            renderCanvas();
-          };
-          img.src = activePage.backgroundImage;
-        }
-      }
-
-      const pageToDraw: BookPage = draftStroke
-        ? { ...activePage, strokes: [...activePage.strokes, draftStroke] }
-        : activePage;
-
-      renderFullPageToContext(ctx, pageToDraw, bgImg);
-
-      if (draftShape) {
-        drawShape(ctx, draftShape);
-      }
-
-      // Draw selection outline & resize handle
-      if (selection && !editingTextId) {
-        if (selection.kind === 'shape') {
-          const sh = activePage.shapes.find((s) => s.id === selection.id);
-          if (sh) {
-            drawSelectionFrame(ctx, sh.x, sh.y, sh.w, sh.h);
-          }
-        } else {
-          const tx = activePage.texts.find((t) => t.id === selection.id);
-          if (tx) {
-            const h = measureTextBoxHeight(ctx, tx);
-            drawSelectionFrame(ctx, tx.x, tx.y, tx.w, h);
-          }
-        }
-      }
-
-      ctx.restore();
-    },
-    [activePage, selection, editingTextId]
-  );
-
-  useEffect(() => {
-    renderCanvas();
-  }, [renderCanvas, settings.pageViewMode]);
-
-  const drawSelectionFrame = (
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number
-  ) => {
-    ctx.save();
-    ctx.strokeStyle = '#1E40AF';
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([5, 4]);
-    ctx.strokeRect(x - 4, y - 4, w + 8, h + 8);
-    ctx.setLineDash([]);
-
-    // Resize handle on bottom-left (natural corner in RTL)
-    const hx = x - 4;
-    const hy = y + h + 4;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.strokeStyle = '#1E40AF';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.rect(hx - 6, hy - 6, 12, 12);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-  };
-
-  const getLogicalCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !activePage) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((e.clientX - rect.left) / rect.width) * activePage.width,
-      y: ((e.clientY - rect.top) / rect.height) * activePage.height,
-    };
-  };
-
-  const hitTestSelection = (x: number, y: number): { target: SelectionState; isResize: boolean } | null => {
-    if (!activePage || !canvasRef.current) return null;
-    const ctx = canvasRef.current.getContext('2d')!;
-
-    // First check resize handle of currently selected item
-    if (selection) {
-      if (selection.kind === 'shape') {
-        const sh = activePage.shapes.find((s) => s.id === selection.id);
-        if (sh) {
-          const hx = sh.x - 4;
-          const hy = sh.y + sh.h + 4;
-          if (Math.abs(x - hx) <= 14 && Math.abs(y - hy) <= 14) {
-            return { target: selection, isResize: true };
-          }
-        }
-      } else {
-        const tx = activePage.texts.find((t) => t.id === selection.id);
-        if (tx) {
-          const h = measureTextBoxHeight(ctx, tx);
-          const hx = tx.x - 4;
-          const hy = tx.y + h + 4;
-          if (Math.abs(x - hx) <= 14 && Math.abs(y - hy) <= 14) {
-            return { target: selection, isResize: true };
-          }
-        }
-      }
-    }
-
-    // Check texts (top layer)
-    for (let i = activePage.texts.length - 1; i >= 0; i--) {
-      const tx = activePage.texts[i];
-      const h = measureTextBoxHeight(ctx, tx);
-      if (x >= tx.x - 6 && x <= tx.x + tx.w + 6 && y >= tx.y - 6 && y <= tx.y + h + 6) {
-        return { target: { kind: 'text', id: tx.id }, isResize: false };
-      }
-    }
-
-    // Check shapes
-    for (let i = activePage.shapes.length - 1; i >= 0; i--) {
-      const sh = activePage.shapes[i];
-      if (x >= sh.x - 10 && x <= sh.x + sh.w + 10 && y >= sh.y - 10 && y <= sh.y + sh.h + 10) {
-        return { target: { kind: 'shape', id: sh.id }, isResize: false };
-      }
-    }
-
-    return null;
-  };
-
-  const startViewportPan = (pointerId: number, clientX: number, clientY: number) => {
+  const startViewportPan = useCallback((pointerId: number, clientX: number, clientY: number) => {
     const vp = viewportRef.current;
     if (!vp) return;
-    panMovedRef.current = false;
     panStateRef.current = {
       pointerId,
       startX: clientX,
@@ -602,7 +458,7 @@ export function BookEditor({
       startScrollTop: vp.scrollTop,
     };
     setIsPanning(true);
-  };
+  }, []);
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     const vp = viewportRef.current;
@@ -612,11 +468,8 @@ export function BookEditor({
     if (e.pointerType === 'touch') {
       touchPointsRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (touchPointsRef.current.size === 2) {
-        // Cancel any accidental single-finger stroke/shape drag immediately!
-        dragRef.current = null;
         panStateRef.current = null;
         setIsPanning(false);
-        renderCanvas();
 
         const pts = Array.from(touchPointsRef.current.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -634,8 +487,9 @@ export function BookEditor({
       }
     }
 
-    // Allow panning by dragging on empty backdrop outside the canvas, OR middle mouse button
-    const isBackdrop = e.target === e.currentTarget || (e.target as HTMLElement).dataset?.panBackdrop === 'true';
+    // Allow panning by dragging on empty backdrop outside any canvas, middle mouse button, hand tool, or Space
+    const isBackdrop =
+      e.target === e.currentTarget || (e.target as HTMLElement).dataset?.panBackdrop === 'true';
     if (isBackdrop || e.button === 1 || tool === 'hand' || spacePressed) {
       startViewportPan(e.pointerId, e.clientX, e.clientY);
     }
@@ -675,9 +529,6 @@ export function BookEditor({
     if (panStateRef.current && panStateRef.current.pointerId === e.pointerId) {
       const dx = e.clientX - panStateRef.current.startX;
       const dy = e.clientY - panStateRef.current.startY;
-      if (Math.hypot(dx, dy) > 6) {
-        panMovedRef.current = true;
-      }
       vp.scrollLeft = panStateRef.current.startScrollLeft - dx;
       vp.scrollTop = panStateRef.current.startScrollTop - dy;
     }
@@ -696,431 +547,75 @@ export function BookEditor({
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!activePage || e.button === 2) return;
-    setShapeMenuOpen(false);
-    setAddPageMenuOpen(false);
-    setPageSettingsOpen(false);
-
-    // If two fingers are touching or pinching, don't start drawing
-    if (e.pointerType === 'touch' && touchPointsRef.current.size >= 1) {
-      // Also record this pointer at viewport level immediately
-      touchPointsRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (touchPointsRef.current.size >= 2) {
-        dragRef.current = null;
-        return;
-      }
-    }
-
-    // Pan mode (hand tool, space bar, or middle mouse)
-    if (tool === 'hand' || spacePressed || e.button === 1) {
-      e.stopPropagation();
-      startViewportPan(e.pointerId, e.clientX, e.clientY);
-      return;
-    }
-
-    if (editingTextId) {
-      setEditingTextId(null);
-      return;
-    }
-
-    const { x, y } = getLogicalCoords(e);
-    e.currentTarget.setPointerCapture(e.pointerId);
-
-    if (tool === 'pen' || tool === 'highlighter') {
-      const stroke: CanvasStroke = {
-        id: generateId('st'),
-        tool,
-        color: tool === 'pen' ? penColor : highlighterColor,
-        size: tool === 'pen' ? penSize : highlighterSize,
-        opacity: tool === 'pen' ? 1 : 0.42,
-        points: [{ x, y }],
-      };
-      dragRef.current = {
-        mode: 'draw-stroke',
-        startX: x,
-        startY: y,
-        currentStroke: stroke,
-        snapshotBefore: activePage,
-      };
-      renderCanvas(stroke);
-      return;
-    }
-
-    if (tool === 'eraser') {
-      const remaining = activePage.strokes.filter((s) => !isPointNearStroke(x, y, s, 16));
-      const erased = remaining.length !== activePage.strokes.length;
-      dragRef.current = {
-        mode: 'erase',
-        startX: x,
-        startY: y,
-        erasedAny: erased,
-        snapshotBefore: activePage,
-      };
-      if (erased) {
-        commitPageChange({ ...activePage, strokes: remaining, updatedAt: Date.now() }, false);
-      }
-      return;
-    }
-
-    if (tool === 'shape') {
-      const shape: CanvasShape = {
-        id: generateId('sh'),
-        type: selectedShapeType,
-        x,
-        y,
-        w: 2,
-        h: 2,
-        strokeColor: shapeStrokeColor,
-        fillColor: shapeFillColor,
-        strokeWidth: shapeStrokeWidth,
-        lineStyle: shapeLineStyle,
-        opacity: shapeOpacity,
-      };
-      dragRef.current = {
-        mode: 'draw-shape',
-        startX: x,
-        startY: y,
-        draftShape: shape,
-        snapshotBefore: activePage,
-      };
-      return;
-    }
-
-    if (tool === 'text') {
-      // Check if clicking an existing text box first
-      const hit = hitTestSelection(x, y);
-      if (hit && hit.target.kind === 'text') {
-        setSelection(hit.target);
-        setEditingTextId(hit.target.id);
-        return;
-      }
-
-      const defaultW = 280;
-      const clampedX = Math.max(24, Math.min(activePage.width - defaultW - 24, x - defaultW + 20));
-      const clampedY = Math.max(24, Math.min(activePage.height - 80, y - 16));
-      const newText: CanvasText = {
-        id: generateId('tx'),
-        x: clampedX,
-        y: clampedY,
-        w: defaultW,
-        text: '',
-        color: textColor,
-        fontSize: textSize,
-        bold: textBold,
-        align: textAlign,
-        bgColor: textBgColor,
-      };
-      commitPageChange(
-        {
-          ...activePage,
-          texts: [...activePage.texts, newText],
-          updatedAt: Date.now(),
-        },
-        true,
-        activePage
-      );
-      setSelection({ kind: 'text', id: newText.id });
-      setEditingTextId(newText.id);
-      return;
-    }
-
-    if (tool === 'select') {
-      const hit = hitTestSelection(x, y);
-      if (!hit) {
-        setSelection(null);
-        return;
-      }
-      setSelection(hit.target);
-      if (hit.target.kind === 'shape') {
-        const sh = activePage.shapes.find((s) => s.id === hit.target.id);
-        if (!sh) return;
-        dragRef.current = {
-          mode: hit.isResize ? 'resize' : 'move',
-          startX: x,
-          startY: y,
-          origX: sh.x,
-          origY: sh.y,
-          origW: sh.w,
-          origH: sh.h,
-          target: hit.target,
-          snapshotBefore: activePage,
-        };
-      } else {
-        const tx = activePage.texts.find((t) => t.id === hit.target.id);
-        if (!tx) return;
-        dragRef.current = {
-          mode: hit.isResize ? 'resize' : 'move',
-          startX: x,
-          startY: y,
-          origX: tx.x,
-          origY: tx.y,
-          origW: tx.w,
-          origH: 40,
-          target: hit.target,
-          snapshotBefore: activePage,
-        };
-      }
-    }
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const drag = dragRef.current;
-    if (!drag || !activePage) return;
-    const { x, y } = getLogicalCoords(e);
-
-    if (drag.mode === 'draw-stroke' && drag.currentStroke) {
-      drag.currentStroke = {
-        ...drag.currentStroke,
-        points: [...drag.currentStroke.points, { x, y }],
-      };
-      renderCanvas(drag.currentStroke);
-      return;
-    }
-
-    if (drag.mode === 'erase') {
-      const remaining = activePage.strokes.filter((s) => !isPointNearStroke(x, y, s, 18));
-      if (remaining.length !== activePage.strokes.length) {
-        drag.erasedAny = true;
-        commitPageChange({ ...activePage, strokes: remaining, updatedAt: Date.now() }, false);
-      }
-      return;
-    }
-
-    if (drag.mode === 'draw-shape' && drag.draftShape) {
-      let w = x - drag.startX;
-      let h = y - drag.startY;
-      if (e.shiftKey || drag.draftShape.type === 'square' || drag.draftShape.type === 'circle') {
-        const side = Math.max(Math.abs(w), Math.abs(h));
-        w = (w < 0 ? -1 : 1) * side;
-        h = (h < 0 ? -1 : 1) * side;
-      }
-      const nextShape: CanvasShape = {
-        ...drag.draftShape,
-        x: w < 0 ? drag.startX + w : drag.startX,
-        y: h < 0 ? drag.startY + h : drag.startY,
-        w: Math.max(8, Math.abs(w)),
-        h: Math.max(8, Math.abs(h)),
-      };
-      drag.draftShape = nextShape;
-      renderCanvas(undefined, nextShape);
-      return;
-    }
-
-    if (drag.mode === 'move' && drag.target) {
-      const dx = x - drag.startX;
-      const dy = y - drag.startY;
-      if (drag.target.kind === 'shape') {
-        commitPageChange(
-          {
-            ...activePage,
-            shapes: activePage.shapes.map((s) =>
-              s.id === drag.target!.id
-                ? { ...s, x: (drag.origX || 0) + dx, y: (drag.origY || 0) + dy }
-                : s
-            ),
-            updatedAt: Date.now(),
-          },
-          false
-        );
-      } else {
-        commitPageChange(
-          {
-            ...activePage,
-            texts: activePage.texts.map((t) =>
-              t.id === drag.target!.id
-                ? { ...t, x: (drag.origX || 0) + dx, y: (drag.origY || 0) + dy }
-                : t
-            ),
-            updatedAt: Date.now(),
-          },
-          false
-        );
-      }
-      return;
-    }
-
-    if (drag.mode === 'resize' && drag.target) {
-      const dx = x - drag.startX;
-      const dy = y - drag.startY;
-      if (drag.target.kind === 'shape') {
-        const origRight = (drag.origX || 0) + (drag.origW || 40);
-        let newW = Math.max(24, (drag.origW || 40) - dx);
-        let newH = Math.max(24, (drag.origH || 40) + dy);
-        if (e.shiftKey) {
-          const s = Math.max(newW, newH);
-          newW = s;
-          newH = s;
-        }
-        commitPageChange(
-          {
-            ...activePage,
-            shapes: activePage.shapes.map((s) =>
-              s.id === drag.target!.id ? { ...s, x: origRight - newW, w: newW, h: newH } : s
-            ),
-            updatedAt: Date.now(),
-          },
-          false
-        );
-      } else {
-        const origRight = (drag.origX || 0) + (drag.origW || 180);
-        const newW = Math.max(90, (drag.origW || 180) - dx);
-        commitPageChange(
-          {
-            ...activePage,
-            texts: activePage.texts.map((t) =>
-              t.id === drag.target!.id ? { ...t, x: origRight - newW, w: newW } : t
-            ),
-            updatedAt: Date.now(),
-          },
-          false
-        );
-      }
-    }
-  };
-
-  const handlePointerUp = () => {
-    const drag = dragRef.current;
-    dragRef.current = null;
-    if (!drag || !activePage) return;
-
-    if (drag.mode === 'draw-stroke' && drag.currentStroke) {
-      commitPageChange(
-        {
-          ...activePage,
-          strokes: [...activePage.strokes, drag.currentStroke],
-          updatedAt: Date.now(),
-        },
-        true,
-        drag.snapshotBefore
-      );
-      return;
-    }
-
-    if (drag.mode === 'erase' && drag.erasedAny && drag.snapshotBefore) {
-      setHistoryMap((prev) => {
-        const stack = prev[activePage.id] || [];
-        return { ...prev, [activePage.id]: [...stack.slice(-29), drag.snapshotBefore!] };
-      });
-      return;
-    }
-
-    if (drag.mode === 'draw-shape' && drag.draftShape) {
-      const sh = drag.draftShape;
-      // If user just clicked without dragging, insert a nice default-size shape!
-      const finalShape: CanvasShape =
-        sh.w < 16 && sh.h < 16
-          ? {
-              ...sh,
-              x: Math.max(20, sh.x - 70),
-              y: Math.max(20, sh.y - 60),
-              w: 140,
-              h: sh.type === 'line' || sh.type === 'arrow' || sh.type === 'double_arrow' || sh.type === 'number_line' || sh.type === 'dashed_line' || sh.type === 'double_line' ? 40 : 120,
-            }
-          : sh;
-      commitPageChange(
-        {
-          ...activePage,
-          shapes: [...activePage.shapes, finalShape],
-          updatedAt: Date.now(),
-        },
-        true,
-        drag.snapshotBefore
-      );
-      setSelection({ kind: 'shape', id: finalShape.id });
-      setTool('select');
-      return;
-    }
-
-    if ((drag.mode === 'move' || drag.mode === 'resize') && drag.snapshotBefore) {
-      setHistoryMap((prev) => {
-        const stack = prev[activePage.id] || [];
-        return { ...prev, [activePage.id]: [...stack.slice(-29), drag.snapshotBefore!] };
-      });
-    }
-  };
-
-  const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!activePage) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * activePage.width;
-    const y = ((e.clientY - rect.top) / rect.height) * activePage.height;
-    const hit = hitTestSelection(x, y);
-    if (hit && hit.target.kind === 'text') {
-      setSelection(hit.target);
-      setEditingTextId(hit.target.id);
-    }
-  };
-
-  // Selected item helpers
+  // Selected item helpers (resolved from the page that actually owns the selection!)
+  const selectionPage = selection
+    ? book.pages.find((p) => p.id === selection.pageId)
+    : activePage;
   const selectedShape =
     selection?.kind === 'shape'
-      ? activePage?.shapes.find((s) => s.id === selection.id)
+      ? selectionPage?.shapes.find((s) => s.id === selection.id)
       : undefined;
   const selectedText =
     selection?.kind === 'text'
-      ? activePage?.texts.find((t) => t.id === selection.id)
+      ? selectionPage?.texts.find((t) => t.id === selection.id)
       : undefined;
-  const editingTextItem = editingTextId
-    ? activePage?.texts.find((t) => t.id === editingTextId)
-    : undefined;
 
   const updateSelectedShape = (patch: Partial<CanvasShape>) => {
-    if (!activePage || !selectedShape) return;
+    if (!selectionPage || !selectedShape) return;
     commitPageChange(
       {
-        ...activePage,
-        shapes: activePage.shapes.map((s) => (s.id === selectedShape.id ? { ...s, ...patch } : s)),
+        ...selectionPage,
+        shapes: selectionPage.shapes.map((s) => (s.id === selectedShape.id ? { ...s, ...patch } : s)),
         updatedAt: Date.now(),
       },
       true,
-      activePage
+      selectionPage
     );
   };
 
   const updateSelectedText = (patch: Partial<CanvasText>, recordHistory = true) => {
-    if (!activePage || !selectedText) return;
+    if (!selectionPage || !selectedText) return;
     commitPageChange(
       {
-        ...activePage,
-        texts: activePage.texts.map((t) => (t.id === selectedText.id ? { ...t, ...patch } : t)),
+        ...selectionPage,
+        texts: selectionPage.texts.map((t) => (t.id === selectedText.id ? { ...t, ...patch } : t)),
         updatedAt: Date.now(),
       },
       recordHistory,
-      recordHistory ? activePage : undefined
+      recordHistory ? selectionPage : undefined
     );
   };
 
   const duplicateSelected = () => {
-    if (!activePage || !selection) return;
+    if (!selectionPage || !selection) return;
     if (selection.kind === 'shape' && selectedShape) {
       const copy: CanvasShape = {
         ...selectedShape,
         id: generateId('sh'),
-        x: Math.min(activePage.width - 40, selectedShape.x + 24),
-        y: Math.min(activePage.height - 40, selectedShape.y + 24),
+        x: Math.min(selectionPage.width - 40, selectedShape.x + 24),
+        y: Math.min(selectionPage.height - 40, selectedShape.y + 24),
       };
       commitPageChange(
-        { ...activePage, shapes: [...activePage.shapes, copy], updatedAt: Date.now() },
+        { ...selectionPage, shapes: [...selectionPage.shapes, copy], updatedAt: Date.now() },
         true,
-        activePage
+        selectionPage
       );
-      setSelection({ kind: 'shape', id: copy.id });
+      setSelection({ pageId: selectionPage.id, kind: 'shape', id: copy.id });
     } else if (selection.kind === 'text' && selectedText) {
       const copy: CanvasText = {
         ...selectedText,
         id: generateId('tx'),
-        x: Math.min(activePage.width - 80, selectedText.x + 20),
-        y: Math.min(activePage.height - 60, selectedText.y + 24),
+        x: Math.min(selectionPage.width - 80, selectedText.x + 20),
+        y: Math.min(selectionPage.height - 60, selectedText.y + 24),
+        fromPdf: false,
+        origRect: undefined,
       };
       commitPageChange(
-        { ...activePage, texts: [...activePage.texts, copy], updatedAt: Date.now() },
+        { ...selectionPage, texts: [...selectionPage.texts, copy], updatedAt: Date.now() },
         true,
-        activePage
+        selectionPage
       );
-      setSelection({ kind: 'text', id: copy.id });
+      setSelection({ pageId: selectionPage.id, kind: 'text', id: copy.id });
     }
   };
 
@@ -1200,33 +695,78 @@ export function BookEditor({
   const handleUploadPdfPages = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setImportingStatus('جارٍ استيراد ملف PDF...');
+    setImportingStatus('جارٍ فتح الصفحة الأولى بسرعة...');
     try {
-      const rendered = await importPdfAsPages(file, (curr, total) => {
-        setImportingStatus(`جارٍ تحويل صفحة ${curr} من ${total}...`);
+      let totalImported = 0;
+      await fastImportPdfProgressive(file, {
+        onFirstPage: (first, totalPages) => {
+          prewarmImageCache(first.dataUrl);
+          totalImported = 1;
+          const firstPage: BookPage = {
+            id: generateId('pg'),
+            title: first.name,
+            template: 'blank',
+            paperColor: '#FFFFFF',
+            width: first.width,
+            height: first.height,
+            backgroundImage: first.dataUrl,
+            backgroundImageName: first.name,
+            sourceType: 'pdf',
+            rawPdfId: first.rawPdfId,
+            pdfPageIndex: first.pdfPageIndex,
+            strokes: [],
+            shapes: [],
+            texts: [],
+            updatedAt: Date.now(),
+          };
+          const currentBook = bookRef.current;
+          const nextBook: Book = {
+            ...currentBook,
+            updatedAt: Date.now(),
+            pages: [...currentBook.pages, firstPage],
+          };
+          bookRef.current = nextBook;
+          onUpdateBookRef.current(nextBook);
+          setActivePageId(firstPage.id);
+          scrollToPage(firstPage.id);
+          if (totalPages > 1) {
+            setImportingStatus(`جارٍ تجهيز الصفحات (1 من ${totalPages})...`);
+          }
+        },
+        onBatch: (batch, done, totalPages) => {
+          const newPages: BookPage[] = batch.map((r) => {
+            prewarmImageCache(r.dataUrl);
+            return {
+              id: generateId('pg'),
+              title: r.name,
+              template: 'blank',
+              paperColor: '#FFFFFF',
+              width: r.width,
+              height: r.height,
+              backgroundImage: r.dataUrl,
+              backgroundImageName: r.name,
+              sourceType: 'pdf',
+              rawPdfId: r.rawPdfId,
+              pdfPageIndex: r.pdfPageIndex,
+              strokes: [],
+              shapes: [],
+              texts: [],
+              updatedAt: Date.now(),
+            };
+          });
+          totalImported = done;
+          const currentBook = bookRef.current;
+          const nextBook: Book = {
+            ...currentBook,
+            updatedAt: Date.now(),
+            pages: [...currentBook.pages, ...newPages],
+          };
+          bookRef.current = nextBook;
+          onUpdateBookRef.current(nextBook);
+          setImportingStatus(`جارٍ تجهيز الصفحات (${done} من ${totalPages})...`);
+        },
       });
-      const newPages: BookPage[] = rendered.map((r) => ({
-        id: generateId('pg'),
-        title: r.name,
-        template: 'blank',
-        paperColor: '#FFFFFF',
-        width: r.width,
-        height: r.height,
-        backgroundImage: r.dataUrl,
-        backgroundImageName: r.name,
-        sourceType: 'pdf',
-        strokes: [],
-        shapes: [],
-        texts: [],
-        updatedAt: Date.now(),
-      }));
-      onUpdateBook({
-        ...book,
-        updatedAt: Date.now(),
-        pages: [...book.pages, ...newPages],
-      });
-      if (newPages[0]) setActivePageId(newPages[0].id);
-      showToast(`تم استيراد ${newPages.length} صفحة من ملف PDF`);
+      showToast(`تم استيراد ${totalImported} صفحة من ملف PDF بنجاح`);
     } catch {
       showToast('تعذّر قراءة ملف PDF. تأكد من أن الملف غير محمي بكلمة مرور.');
     } finally {
@@ -1252,6 +792,8 @@ export function BookEditor({
       strokes: page.strokes.map((s) => ({ ...s, id: generateId('st') })),
       shapes: page.shapes.map((s) => ({ ...s, id: generateId('sh') })),
       texts: page.texts.map((t) => ({ ...t, id: generateId('tx') })),
+      masks: page.masks?.map((m) => ({ ...m, id: generateId('mask') })),
+      images: page.images?.map((im) => ({ ...im, id: generateId('img') })),
       updatedAt: Date.now(),
     };
     const idx = book.pages.findIndex((p) => p.id === page.id);
@@ -1521,11 +1063,21 @@ export function BookEditor({
 
           <button
             type="button"
+            onClick={() => setPdfEditorOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E40AF]/35 bg-[#1E40AF]/8 px-3 py-1.5 text-xs font-semibold text-[#1E40AF] transition-colors hover:bg-[#1E40AF]/15 dark:border-[#60A5FA]/40 dark:bg-[#3B82F6]/20 dark:text-[#93C5FD] dark:hover:bg-[#3B82F6]/30 whitespace-nowrap shrink-0"
+            title="تعديل عناصر كل صفحة في الملف (الألوان، الخطوط، الأماكن، الخلفية، الإضافة والحذف)"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>تعديل pdf</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onExportPdf}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E40AF] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] whitespace-nowrap shrink-0"
           >
             <FileDown className="h-3.5 w-3.5" />
-            <span>تصدير PDF</span>
+            <span className="hidden sm:inline">تصدير PDF</span>
           </button>
         </div>
       </header>
@@ -2352,129 +1904,46 @@ export function BookEditor({
             <div data-pan-backdrop="true" className="mx-auto flex flex-col items-center gap-7">
               {isContinuous ? (
                 <>
-                  {book.pages.map((page, idx) => {
-                    const isActive = page.id === activePage.id;
-                    return (
-                      <div
-                        key={page.id}
-                        ref={(el) => {
-                          if (el) pageElRefs.current.set(page.id, el);
-                          else pageElRefs.current.delete(page.id);
-                        }}
-                        data-pan-backdrop="true"
-                        className="flex flex-col items-center gap-2 scroll-mt-6"
-                      >
-                        <div
-                          data-pan-backdrop="true"
-                          className="flex w-full items-center justify-between px-1 text-[11px] font-medium"
-                          style={{ maxWidth: Math.round(page.width * zoom) }}
-                        >
-                          <span
-                            className={`tabular-nums ${
-                              isActive
-                                ? 'text-[#1E40AF] dark:text-[#60A5FA]'
-                                : 'text-[#5B6472] dark:text-[#98A4B8]'
-                            }`}
-                          >
-                            صفحة {idx + 1} من {book.pages.length}
-                            {page.title ? ` · ${page.title}` : ''}
-                          </span>
-                          {!isActive && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActivePageId(page.id);
-                                setSelection(null);
-                                setEditingTextId(null);
-                              }}
-                              className="text-[11px] text-[#5B6472] hover:text-[#1E40AF] dark:text-[#98A4B8] dark:hover:text-[#60A5FA]"
-                            >
-                              اضغط للتحرير
-                            </button>
-                          )}
-                        </div>
-
-                        <div
-                          data-pan-backdrop={!isActive ? 'true' : undefined}
-                          onClick={
-                            !isActive
-                              ? () => {
-                                  if (panMovedRef.current) return;
-                                  setActivePageId(page.id);
-                                  setSelection(null);
-                                  setEditingTextId(null);
-                                }
-                              : undefined
-                          }
-                          className={`relative shrink-0 paper-shadow bg-white transition-shadow ${
-                            isActive
-                              ? 'ring-2 ring-[#1E40AF]/60 dark:ring-[#60A5FA]/70'
-                              : 'cursor-pointer ring-1 ring-black/5 hover:ring-[#1E40AF]/35 dark:ring-white/10 dark:hover:ring-[#60A5FA]/40'
-                          }`}
-                          style={{
-                            width: Math.round(page.width * zoom),
-                            height: Math.round(page.height * zoom),
-                          }}
-                        >
-                          {isActive ? (
-                            <>
-                              <canvas
-                                ref={canvasRef}
-                                onPointerDown={handlePointerDown}
-                                onPointerMove={handlePointerMove}
-                                onPointerUp={handlePointerUp}
-                                onPointerCancel={handlePointerUp}
-                                onDoubleClick={handleCanvasDoubleClick}
-                                className={`block h-full w-full touch-none ${cursorClass}`}
-                              />
-
-                              {editingTextItem && (
-                                <textarea
-                                  ref={textareaRef}
-                                  value={editingTextItem.text}
-                                  onChange={(e) => updateSelectedText({ text: e.target.value }, false)}
-                                  onBlur={() => {
-                                    if (!editingTextItem.text.trim()) {
-                                      commitPageChange(
-                                        {
-                                          ...activePage,
-                                          texts: activePage.texts.filter((t) => t.id !== editingTextItem.id),
-                                          updatedAt: Date.now(),
-                                        },
-                                        false
-                                      );
-                                      setSelection(null);
-                                    }
-                                    setEditingTextId(null);
-                                  }}
-                                  placeholder="اكتب النص هنا..."
-                                  dir="rtl"
-                                  className="absolute z-20 resize-none rounded-md border-2 border-[#1E40AF] px-2.5 py-1.5 leading-[1.55] shadow-md focus:outline-none"
-                                  style={{
-                                    left: editingTextItem.x * zoom,
-                                    top: editingTextItem.y * zoom,
-                                    width: Math.max(120, editingTextItem.w * zoom),
-                                    minHeight: Math.max(48, editingTextItem.fontSize * 2.2 * zoom),
-                                    fontSize: Math.max(12, editingTextItem.fontSize * zoom),
-                                    fontWeight: editingTextItem.bold ? 700 : 400,
-                                    color: editingTextItem.color,
-                                    textAlign: editingTextItem.align,
-                                    backgroundColor:
-                                      editingTextItem.bgColor && editingTextItem.bgColor !== 'transparent'
-                                        ? editingTextItem.bgColor
-                                        : 'rgba(255,255,255,0.92)',
-                                    fontFamily: '"IBM Plex Sans Arabic", system-ui, sans-serif',
-                                  }}
-                                />
-                              )}
-                            </>
-                          ) : (
-                            <StaticPageCanvas page={page} imageCache={imageCacheRef.current} />
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {book.pages.map((page, idx) => (
+                    <FastPageCanvas
+                      key={page.id}
+                      page={page}
+                      pageIndex={idx}
+                      totalPages={book.pages.length}
+                      isActive={page.id === activePage.id}
+                      isContinuous={true}
+                      zoom={zoom}
+                      tool={tool}
+                      spacePressed={spacePressed}
+                      cursorClass={cursorClass}
+                      penColor={penColor}
+                      penSize={penSize}
+                      highlighterColor={highlighterColor}
+                      highlighterSize={highlighterSize}
+                      selectedShapeType={selectedShapeType}
+                      shapeStrokeColor={shapeStrokeColor}
+                      shapeFillColor={shapeFillColor}
+                      shapeStrokeWidth={shapeStrokeWidth}
+                      shapeLineStyle={shapeLineStyle}
+                      shapeOpacity={shapeOpacity}
+                      textColor={textColor}
+                      textSize={textSize}
+                      textBold={textBold}
+                      textAlign={textAlign}
+                      textBgColor={textBgColor}
+                      selection={selection && selection.pageId === page.id ? selection : null}
+                      editingTextId={page.id === activePage.id ? editingTextId : null}
+                      onActivatePage={handleActivatePage}
+                      onSelect={handleSelectItem}
+                      onStartEditText={handleStartEditText}
+                      onCommitPage={commitPageChange}
+                      onRecordHistorySnapshot={handleRecordHistorySnapshot}
+                      onAfterShapeInserted={handleAfterShapeInserted}
+                      onStartPan={startViewportPan}
+                      isMultiTouchActive={isMultiTouchActive}
+                      registerPageRef={registerPageRef}
+                    />
+                  ))}
 
                   {/* Continuous mode footer action bar */}
                   <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-[#E2E5EA] bg-white px-3 py-2 shadow-sm dark:border-[#263042] dark:bg-[#161C27]">
@@ -2512,64 +1981,42 @@ export function BookEditor({
                 </>
               ) : (
                 <>
-                  <div
-                    className="relative shrink-0 paper-shadow bg-white"
-                    style={{
-                      width: Math.round(activePage.width * zoom),
-                      height: Math.round(activePage.height * zoom),
-                    }}
-                  >
-                    <canvas
-                      ref={canvasRef}
-                      onPointerDown={handlePointerDown}
-                      onPointerMove={handlePointerMove}
-                      onPointerUp={handlePointerUp}
-                      onPointerCancel={handlePointerUp}
-                      onDoubleClick={handleCanvasDoubleClick}
-                      className={`block h-full w-full touch-none ${cursorClass}`}
-                    />
-
-                    {/* Inline RTL Text Editor Overlay */}
-                    {editingTextItem && (
-                      <textarea
-                        ref={textareaRef}
-                        value={editingTextItem.text}
-                        onChange={(e) => updateSelectedText({ text: e.target.value }, false)}
-                        onBlur={() => {
-                          if (!editingTextItem.text.trim()) {
-                            commitPageChange(
-                              {
-                                ...activePage,
-                                texts: activePage.texts.filter((t) => t.id !== editingTextItem.id),
-                                updatedAt: Date.now(),
-                              },
-                              false
-                            );
-                            setSelection(null);
-                          }
-                          setEditingTextId(null);
-                        }}
-                        placeholder="اكتب النص هنا..."
-                        dir="rtl"
-                        className="absolute z-20 resize-none rounded-md border-2 border-[#1E40AF] px-2.5 py-1.5 leading-[1.55] shadow-md focus:outline-none"
-                        style={{
-                          left: editingTextItem.x * zoom,
-                          top: editingTextItem.y * zoom,
-                          width: Math.max(120, editingTextItem.w * zoom),
-                          minHeight: Math.max(48, editingTextItem.fontSize * 2.2 * zoom),
-                          fontSize: Math.max(12, editingTextItem.fontSize * zoom),
-                          fontWeight: editingTextItem.bold ? 700 : 400,
-                          color: editingTextItem.color,
-                          textAlign: editingTextItem.align,
-                          backgroundColor:
-                            editingTextItem.bgColor && editingTextItem.bgColor !== 'transparent'
-                              ? editingTextItem.bgColor
-                              : 'rgba(255,255,255,0.92)',
-                          fontFamily: '"IBM Plex Sans Arabic", system-ui, sans-serif',
-                        }}
-                      />
-                    )}
-                  </div>
+                  <FastPageCanvas
+                    page={activePage}
+                    pageIndex={activePageIndex}
+                    totalPages={book.pages.length}
+                    isActive={true}
+                    isContinuous={false}
+                    zoom={zoom}
+                    tool={tool}
+                    spacePressed={spacePressed}
+                    cursorClass={cursorClass}
+                    penColor={penColor}
+                    penSize={penSize}
+                    highlighterColor={highlighterColor}
+                    highlighterSize={highlighterSize}
+                    selectedShapeType={selectedShapeType}
+                    shapeStrokeColor={shapeStrokeColor}
+                    shapeFillColor={shapeFillColor}
+                    shapeStrokeWidth={shapeStrokeWidth}
+                    shapeLineStyle={shapeLineStyle}
+                    shapeOpacity={shapeOpacity}
+                    textColor={textColor}
+                    textSize={textSize}
+                    textBold={textBold}
+                    textAlign={textAlign}
+                    textBgColor={textBgColor}
+                    selection={selection && selection.pageId === activePage.id ? selection : null}
+                    editingTextId={editingTextId}
+                    onActivatePage={handleActivatePage}
+                    onSelect={handleSelectItem}
+                    onStartEditText={handleStartEditText}
+                    onCommitPage={commitPageChange}
+                    onRecordHistorySnapshot={handleRecordHistorySnapshot}
+                    onAfterShapeInserted={handleAfterShapeInserted}
+                    onStartPan={startViewportPan}
+                    isMultiTouchActive={isMultiTouchActive}
+                  />
 
                   {/* Clean Page Navigation & Mobile Zoom Strip Below Page */}
                   <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-[#E2E5EA] bg-white px-3 py-2 shadow-sm dark:border-[#263042] dark:bg-[#161C27]">
@@ -2692,6 +2139,16 @@ export function BookEditor({
           setClearDrawingsConfirm(false);
         }}
         onCancel={() => setClearDrawingsConfirm(false)}
+      />
+
+      {/* Full-Control Page-by-Page PDF Element Editor Studio */}
+      <PdfElementEditorModal
+        open={pdfEditorOpen}
+        book={book}
+        initialPageId={activePage?.id || book.pages[0]?.id || ''}
+        onUpdateBook={onUpdateBook}
+        onClose={() => setPdfEditorOpen(false)}
+        onExportPdf={onExportPdf}
       />
     </div>
   );

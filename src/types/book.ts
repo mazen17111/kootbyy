@@ -72,6 +72,7 @@ export interface CanvasShape {
   opacity: number;
   flipX?: boolean;
   flipY?: boolean;
+  hidden?: boolean;
 }
 
 export interface CanvasText {
@@ -83,8 +84,49 @@ export interface CanvasText {
   color: string;
   fontSize: number;
   bold: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontFamily?: string;
   align: TextAlign;
   bgColor: string; // 'transparent' or hex
+  opacity?: number;
+  rotation?: number; // degrees
+  lineHeight?: number;
+  hidden?: boolean;
+  fromPdf?: boolean;
+  /** Original bounding box in the PDF page image so moving/editing/deleting cleanly masks the original text */
+  origRect?: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    bgFill: string;
+    enabled?: boolean;
+  };
+}
+
+export interface CanvasMask {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  opacity: number;
+  hidden?: boolean;
+}
+
+export interface CanvasImage {
+  id: string;
+  name?: string;
+  dataUrl: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  opacity: number;
+  rotation?: number;
+  hidden?: boolean;
 }
 
 export interface BookPage {
@@ -96,7 +138,15 @@ export interface BookPage {
   height: number;
   backgroundImage?: string; // Data URL or asset path for image/PDF page
   backgroundImageName?: string;
+  backgroundOpacity?: number;
+  hideBackground?: boolean;
   sourceType: 'blank' | 'image' | 'pdf';
+  /** Link to raw PDF binary stored in IndexedDB for instant element extraction in "تعديل pdf" mode */
+  rawPdfId?: string;
+  pdfPageIndex?: number; // 1-based page number inside original PDF
+  elementsExtracted?: boolean;
+  masks?: CanvasMask[];
+  images?: CanvasImage[];
   strokes: CanvasStroke[];
   shapes: CanvasShape[];
   texts: CanvasText[];

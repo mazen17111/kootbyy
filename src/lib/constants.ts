@@ -87,6 +87,16 @@ export const PAGE_TEMPLATES: { id: PageTemplate; label: string }[] = [
   { id: 'dotted', label: 'منقطة' },
 ];
 
+export const EDITOR_FONTS: { label: string; value: string }[] = [
+  { label: 'IBM Plex عربي (افتراضي)', value: '"IBM Plex Sans Arabic", system-ui, sans-serif' },
+  { label: 'أميري (نسخ كلاسيكي)', value: '"Amiri", Georgia, serif' },
+  { label: 'القاهرة (عصري)', value: '"Cairo", system-ui, sans-serif' },
+  { label: 'تجوال (هادئ)', value: '"Tajawal", system-ui, sans-serif' },
+  { label: 'Arial / بدون زوائد', value: 'Arial, Tahoma, sans-serif' },
+  { label: 'Georgia / كلاسيكي', value: 'Georgia, "Times New Roman", serif' },
+  { label: 'خط أحادي (Monospace)', value: '"Courier New", monospace' },
+];
+
 export const SHAPE_CATEGORIES: {
   id: 'basic' | 'polygons' | 'diagrams';
   label: string;

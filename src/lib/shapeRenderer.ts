@@ -1,5 +1,7 @@
 import type {
   BookPage,
+  CanvasImage,
+  CanvasMask,
   CanvasShape,
   CanvasStroke,
   CanvasText,
@@ -7,6 +9,7 @@ import type {
   PageTemplate,
   ShapeType,
 } from '../types/book';
+import { getCachedImageSync } from './imageCache';
 
 function applyLineStyle(ctx: CanvasRenderingContext2D, style: LineStyle, strokeWidth: number) {
   const sw = Math.max(1, strokeWidth);
@@ -127,6 +130,66 @@ export function drawStroke(ctx: CanvasRenderingContext2D, stroke: CanvasStroke) 
   ctx.restore();
 }
 
+/**
+ * Draws a smooth incremental curve onto a live overlay canvas for zero-lag ink.
+ * For highlighters we redraw the single active stroke cleanly on the transparent overlay
+ * so alpha never doubles up.
+ */
+export function drawActiveStrokeOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  stroke: CanvasStroke
+) {
+  ctx.clearRect(0, 0, width, height);
+  drawStroke(ctx, stroke);
+}
+
+/**
+ * Incremental segment draw for opaque pen strokes (O(1) per pointermove — 120fps).
+ */
+export function drawPenSegmentFast(
+  ctx: CanvasRenderingContext2D,
+  color: string,
+  size: number,
+  points: { x: number; y: number }[]
+) {
+  const len = points.length;
+  if (len === 0) return;
+
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = size;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.globalAlpha = 1;
+
+  if (len === 1) {
+    ctx.beginPath();
+    ctx.arc(points[0].x, points[0].y, size / 2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (len === 2) {
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    ctx.lineTo(points[1].x, points[1].y);
+    ctx.stroke();
+  } else {
+    const p0 = points[len - 3];
+    const p1 = points[len - 2];
+    const p2 = points[len - 1];
+    const mid1X = (p0.x + p1.x) / 2;
+    const mid1Y = (p0.y + p1.y) / 2;
+    const mid2X = (p1.x + p2.x) / 2;
+    const mid2Y = (p1.y + p2.y) / 2;
+    ctx.beginPath();
+    ctx.moveTo(mid1X, mid1Y);
+    ctx.quadraticCurveTo(p1.x, p1.y, mid2X, mid2Y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawPolygonPath(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -186,6 +249,7 @@ function drawArrowHead(
 }
 
 export function drawShape(ctx: CanvasRenderingContext2D, shape: CanvasShape) {
+  if (shape.hidden) return;
   const { type, x, y, w, h, strokeColor, fillColor, strokeWidth, lineStyle, opacity, flipX, flipY } = shape;
   const cx = x + w / 2;
   const cy = y + h / 2;
@@ -653,23 +717,76 @@ export function drawShape(ctx: CanvasRenderingContext2D, shape: CanvasShape) {
   ctx.restore();
 }
 
-export function drawTextBox(ctx: CanvasRenderingContext2D, item: CanvasText) {
-  ctx.save();
-  const paddingX = 10;
-  const paddingY = 6;
-  const lineHeight = item.fontSize * 1.55;
-  ctx.font = `${item.bold ? '700' : '400'} ${item.fontSize}px "IBM Plex Sans Arabic", system-ui, sans-serif`;
-  ctx.textBaseline = 'top';
-  ctx.direction = 'rtl';
+const ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
 
-  const maxTextW = Math.max(40, item.w - paddingX * 2);
+export function detectTextDirection(text: string): 'rtl' | 'ltr' {
+  if (!text) return 'rtl';
+  return ARABIC_CHAR_RE.test(text) ? 'rtl' : 'ltr';
+}
+
+export function drawMaskRect(ctx: CanvasRenderingContext2D, mask: CanvasMask) {
+  if (mask.hidden) return;
+  ctx.save();
+  ctx.globalAlpha = mask.opacity ?? 1;
+  ctx.fillStyle = mask.color || '#FFFFFF';
+  ctx.fillRect(mask.x, mask.y, mask.w, mask.h);
+  ctx.restore();
+}
+
+export function drawInsertedImage(
+  ctx: CanvasRenderingContext2D,
+  item: CanvasImage,
+  imgEl?: HTMLImageElement | null
+) {
+  if (item.hidden) return;
+  const el = imgEl || getCachedImageSync(item.dataUrl);
+  if (!el || !el.complete || el.naturalWidth === 0) return;
+
+  ctx.save();
+  ctx.globalAlpha = item.opacity ?? 1;
+  if (item.rotation) {
+    const cx = item.x + item.w / 2;
+    const cy = item.y + item.h / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate((item.rotation * Math.PI) / 180);
+    ctx.drawImage(el, -item.w / 2, -item.h / 2, item.w, item.h);
+  } else {
+    ctx.drawImage(el, item.x, item.y, item.w, item.h);
+  }
+  ctx.restore();
+}
+
+export function drawTextBox(ctx: CanvasRenderingContext2D, item: CanvasText) {
+  if (item.hidden) return 0;
+  ctx.save();
+  const paddingX = item.fromPdf ? 2 : 10;
+  const paddingY = item.fromPdf ? 1 : 6;
+  const lineRatio = item.lineHeight || (item.fromPdf ? 1.3 : 1.55);
+  const lineHeight = item.fontSize * lineRatio;
+  const fontFamily = item.fontFamily || '"IBM Plex Sans Arabic", system-ui, sans-serif';
+  const weight = item.bold ? '700' : '400';
+  const style = item.italic ? 'italic ' : '';
+  ctx.font = `${style}${weight} ${item.fontSize}px ${fontFamily}`;
+  ctx.textBaseline = 'top';
+  ctx.direction = detectTextDirection(item.text || '');
+  ctx.globalAlpha = item.opacity ?? 1;
+
+  const maxTextW = Math.max(24, item.w - paddingX * 2);
   const lines = wrapArabicText(ctx, item.text || '', maxTextW);
   const totalH = Math.max(lineHeight, lines.length * lineHeight) + paddingY * 2;
+
+  if (item.rotation) {
+    const cx = item.x + item.w / 2;
+    const cy = item.y + totalH / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate((item.rotation * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+  }
 
   if (item.bgColor && item.bgColor !== 'transparent') {
     ctx.fillStyle = item.bgColor;
     ctx.beginPath();
-    ctx.roundRect(item.x, item.y, item.w, totalH, 6);
+    ctx.roundRect(item.x, item.y, item.w, totalH, item.fromPdf ? 2 : 6);
     ctx.fill();
   }
 
@@ -681,7 +798,22 @@ export function drawTextBox(ctx: CanvasRenderingContext2D, item: CanvasText) {
   else if (item.align === 'left') textX = item.x + paddingX;
 
   lines.forEach((line, idx) => {
-    ctx.fillText(line, textX, item.y + paddingY + idx * lineHeight);
+    const ly = item.y + paddingY + idx * lineHeight;
+    ctx.fillText(line, textX, ly);
+    if (item.underline && line.trim()) {
+      const m = ctx.measureText(line);
+      let ux = textX;
+      if (item.align === 'right') ux = textX - m.width;
+      else if (item.align === 'center') ux = textX - m.width / 2;
+      ctx.save();
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = Math.max(1, item.fontSize * 0.065);
+      ctx.beginPath();
+      ctx.moveTo(ux, ly + item.fontSize * 1.08);
+      ctx.lineTo(ux + m.width, ly + item.fontSize * 1.08);
+      ctx.stroke();
+      ctx.restore();
+    }
   });
 
   ctx.restore();
@@ -719,12 +851,16 @@ export function wrapArabicText(
 
 export function measureTextBoxHeight(ctx: CanvasRenderingContext2D, item: CanvasText): number {
   ctx.save();
-  const paddingX = 10;
-  const paddingY = 6;
-  const lineHeight = item.fontSize * 1.55;
-  ctx.font = `${item.bold ? '700' : '400'} ${item.fontSize}px "IBM Plex Sans Arabic", system-ui, sans-serif`;
-  ctx.direction = 'rtl';
-  const maxTextW = Math.max(40, item.w - paddingX * 2);
+  const paddingX = item.fromPdf ? 2 : 10;
+  const paddingY = item.fromPdf ? 1 : 6;
+  const lineRatio = item.lineHeight || (item.fromPdf ? 1.3 : 1.55);
+  const lineHeight = item.fontSize * lineRatio;
+  const fontFamily = item.fontFamily || '"IBM Plex Sans Arabic", system-ui, sans-serif';
+  const weight = item.bold ? '700' : '400';
+  const style = item.italic ? 'italic ' : '';
+  ctx.font = `${style}${weight} ${item.fontSize}px ${fontFamily}`;
+  ctx.direction = detectTextDirection(item.text || '');
+  const maxTextW = Math.max(24, item.w - paddingX * 2);
   const lines = wrapArabicText(ctx, item.text || ' ', maxTextW);
   ctx.restore();
   return Math.max(lineHeight, lines.length * lineHeight) + paddingY * 2;
@@ -768,13 +904,17 @@ function distToSegmentSq(
 export function renderFullPageToContext(
   ctx: CanvasRenderingContext2D,
   page: BookPage,
-  bgImageEl?: HTMLImageElement | null
+  bgImageEl?: HTMLImageElement | null,
+  extraImages?: Map<string, HTMLImageElement>
 ) {
   drawPaperTemplate(ctx, page.width, page.height, page.template, page.paperColor);
 
-  if (bgImageEl && bgImageEl.complete && bgImageEl.naturalWidth > 0) {
+  const bg = bgImageEl ?? (page.backgroundImage ? getCachedImageSync(page.backgroundImage) : null);
+  if (!page.hideBackground && bg && bg.complete && bg.naturalWidth > 0) {
+    ctx.save();
+    ctx.globalAlpha = page.backgroundOpacity ?? 1;
     // Draw fitted image centered preserving aspect ratio
-    const imgRatio = bgImageEl.naturalWidth / bgImageEl.naturalHeight;
+    const imgRatio = bg.naturalWidth / bg.naturalHeight;
     const pageRatio = page.width / page.height;
     let drawW = page.width;
     let drawH = page.height;
@@ -788,7 +928,40 @@ export function renderFullPageToContext(
       drawW = page.height * imgRatio;
       drawX = (page.width - drawW) / 2;
     }
-    ctx.drawImage(bgImageEl, drawX, drawY, drawW, drawH);
+    ctx.drawImage(bg, drawX, drawY, drawW, drawH);
+    ctx.restore();
+  }
+
+  // Cover masks for extracted PDF texts whose original spot needs masking
+  if (!page.hideBackground) {
+    for (const textItem of page.texts) {
+      if (textItem.origRect && textItem.origRect.enabled !== false) {
+        ctx.save();
+        ctx.fillStyle = textItem.origRect.bgFill || page.paperColor || '#FFFFFF';
+        ctx.fillRect(
+          textItem.origRect.x - 2,
+          textItem.origRect.y - 2,
+          textItem.origRect.w + 4,
+          textItem.origRect.h + 4
+        );
+        ctx.restore();
+      }
+    }
+  }
+
+  // User-added whiteout / color masks
+  if (page.masks && page.masks.length > 0) {
+    for (const mask of page.masks) {
+      drawMaskRect(ctx, mask);
+    }
+  }
+
+  // Inserted images / signatures / logos
+  if (page.images && page.images.length > 0) {
+    for (const imgItem of page.images) {
+      const imgEl = extraImages?.get(imgItem.dataUrl) || getCachedImageSync(imgItem.dataUrl);
+      drawInsertedImage(ctx, imgItem, imgEl);
+    }
   }
 
   // Highlighters first so ink and text sit crisply on top

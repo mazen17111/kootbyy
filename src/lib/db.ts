@@ -1,16 +1,24 @@
 import type { Book, StandaloneFile } from '../types/book';
 
 const DB_NAME = 'kutubi_library_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_BOOKS = 'books';
 const STORE_FILES = 'standalone_files';
 const STORE_META = 'meta';
+const STORE_RAW_PDFS = 'raw_pdfs';
+
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
 
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) return cachedDbPromise;
+
+  cachedDbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
-    request.onerror = () => reject(request.error);
+    request.onerror = () => {
+      cachedDbPromise = null;
+      reject(request.error);
+    };
 
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -23,9 +31,53 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
       }
+      if (!db.objectStoreNames.contains(STORE_RAW_PDFS)) {
+        db.createObjectStore(STORE_RAW_PDFS, { keyPath: 'id' });
+      }
     };
 
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+  });
+
+  return cachedDbPromise;
+}
+
+export async function saveRawPdf(id: string, name: string, data: ArrayBuffer): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_RAW_PDFS, 'readwrite');
+    const store = tx.objectStore(STORE_RAW_PDFS);
+    const req = store.put({ id, name, data, updatedAt: Date.now() });
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function getRawPdf(id: string): Promise<{ id: string; name: string; data: ArrayBuffer } | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_RAW_PDFS, 'readonly');
+    const store = tx.objectStore(STORE_RAW_PDFS);
+    const req = store.get(id);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function deleteRawPdf(id: string): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_RAW_PDFS, 'readwrite');
+    const store = tx.objectStore(STORE_RAW_PDFS);
+    const req = store.delete(id);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
   });
 }
 
