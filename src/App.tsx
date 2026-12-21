@@ -3,9 +3,11 @@ import {
   BookOpen,
   BookPlus,
   Download,
+  ExternalLink,
   File,
   FileImage,
   FileText,
+  Link2,
   Loader2,
   Maximize2,
   Minimize2,
@@ -42,6 +44,7 @@ import {
 } from './lib/pdfService';
 import { createSeedBooks } from './lib/seed';
 import { useFullscreen } from './hooks/useFullscreen';
+import { AddLinkModal } from './components/AddLinkModal';
 import { BookCoverCard } from './components/BookCoverCard';
 import { BookEditor } from './components/BookEditor';
 import { BookModal } from './components/BookModal';
@@ -89,6 +92,7 @@ export default function App() {
   // Modals & Fullscreen
   const { isFullscreen, enterFullscreen, toggleFullscreen } = useFullscreen();
   const [writeOutsideOpen, setWriteOutsideOpen] = useState(false);
+  const [addLinkOpen, setAddLinkOpen] = useState(false);
   const [bookModalOpen, setBookModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
@@ -318,9 +322,15 @@ export default function App() {
     }, 600);
   };
 
-  const handleUploadStandaloneFiles = async (fileList: FileList | File[]) => {
+  const handleUploadStandaloneFiles = async (
+    fileList: FileList | File[],
+    sourceUrl?: string
+  ) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
+
+    const safeSourceUrl =
+      sourceUrl && /^https?:\/\//i.test(sourceUrl.trim()) ? sourceUrl.trim() : undefined;
 
     setUploadingStatus('جارٍ فتح الملف بسرعة...');
     try {
@@ -366,6 +376,7 @@ export default function App() {
                   size: file.size,
                   dataUrl: '', // Raw binary lives in raw_pdfs IndexedDB store!
                   kind: 'pdf',
+                  sourceUrl: safeSourceUrl,
                   pages: [firstPage],
                   createdAt: now,
                   updatedAt: now,
@@ -430,6 +441,7 @@ export default function App() {
               size: file.size,
               dataUrl: fallbackDataUrl,
               kind: 'pdf',
+              sourceUrl: safeSourceUrl,
               createdAt: now,
               updatedAt: now,
             };
@@ -464,6 +476,7 @@ export default function App() {
             size: file.size,
             dataUrl,
             kind: 'image',
+            sourceUrl: safeSourceUrl,
             pages: [page],
             createdAt: now,
             updatedAt: now,
@@ -482,6 +495,7 @@ export default function App() {
             size: file.size,
             dataUrl,
             kind: 'other',
+            sourceUrl: safeSourceUrl,
             createdAt: now,
             updatedAt: now,
           };
@@ -493,6 +507,78 @@ export default function App() {
       setUploadingStatus(null);
       if (standaloneUploadRef.current) standaloneUploadRef.current.value = '';
     }
+  };
+
+  const handleImportFromUrl = async (rawUrl: string, customTitle?: string) => {
+    const res = await fetch('/api/fetch-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: rawUrl }),
+    });
+
+    if (!res.ok) {
+      let message = 'تعذّر تحميل الملف من الرابط.';
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) message = data.error;
+      } catch {
+        // Ignore JSON parse failure
+      }
+      throw new Error(message);
+    }
+
+    const contentType = (res.headers.get('content-type') || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const rawNameHeader = res.headers.get('x-kutubi-file-name');
+    const rawFinalUrlHeader = res.headers.get('x-kutubi-final-url');
+
+    let serverFileName = 'file.pdf';
+    if (rawNameHeader) {
+      try {
+        serverFileName = decodeURIComponent(rawNameHeader);
+      } catch {
+        serverFileName = rawNameHeader;
+      }
+    }
+
+    const extMatch = serverFileName.match(/(\.[a-zA-Z0-9]+)$/);
+    const ext = extMatch
+      ? extMatch[1]
+      : contentType === 'application/pdf'
+        ? '.pdf'
+        : contentType === 'image/png'
+          ? '.png'
+          : contentType === 'image/webp'
+            ? '.webp'
+            : contentType === 'image/gif'
+              ? '.gif'
+              : '.jpg';
+
+    const trimmedTitle = customTitle?.trim();
+    const finalFileName = trimmedTitle
+      ? trimmedTitle.toLowerCase().endsWith(ext.toLowerCase())
+        ? trimmedTitle
+        : `${trimmedTitle}${ext}`
+      : serverFileName;
+
+    let savedSourceUrl = rawUrl.trim();
+    if (rawFinalUrlHeader) {
+      try {
+        const decoded = decodeURIComponent(rawFinalUrlHeader);
+        if (/^https?:\/\//i.test(decoded)) savedSourceUrl = decoded;
+      } catch {
+        // Fall back to user-provided URL
+      }
+    }
+
+    const blob = await res.blob();
+    const file = new window.File([blob], finalFileName, {
+      type: contentType || blob.type || 'application/octet-stream',
+    });
+
+    await handleUploadStandaloneFiles([file], savedSourceUrl);
   };
 
   const handleUpdateStandaloneFilePages = (updatedVirtualBook: Book) => {
@@ -888,6 +974,14 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setAddLinkOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-4 py-2 text-sm font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap shrink-0"
+              >
+                <Link2 className="h-4 w-4 text-[#B08A4F] dark:text-[#D4B47C]" />
+                <span>الكتابة على رابط</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setWriteOutsideOpen(true)}
                 className="inline-flex items-center gap-2 rounded-lg border border-[#B08A4F]/55 bg-[#FBF7EE] px-4 py-2 text-sm font-semibold text-[#7A5B2A] transition-colors hover:bg-[#F3EAD5] dark:border-[#D4B47C]/45 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22 whitespace-nowrap shrink-0"
               >
@@ -1034,14 +1128,24 @@ export default function App() {
                   ملفات مرفوعة مباشرة بدون كتاب — اضغط على أي صورة أو ملف PDF للكتابة والرسم فوقه فورًا أو حوّله إلى كتاب.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => standaloneUploadRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap"
-              >
-                <Upload className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
-                رفع ملف آخر
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddLinkOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
+                  من رابط
+                </button>
+                <button
+                  type="button"
+                  onClick={() => standaloneUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4DDD0] bg-[#FFFEFC] px-3 py-1.5 text-xs font-medium text-[#141A24] transition-colors hover:border-[#B08A4F] hover:text-[#142544] dark:border-[#2A3242] dark:bg-[#121620] dark:text-[#F2EFE8] dark:hover:border-[#D4B47C]/60 dark:hover:text-[#D4B47C] whitespace-nowrap"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[#B08A4F] dark:text-[#D4B47C]" />
+                  رفع ملف آخر
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -1096,11 +1200,26 @@ export default function App() {
                           <span aria-hidden="true">·</span>
                           <span>{formatArabicDate(file.updatedAt)}</span>
                         </div>
-                        {canAnnotate && (
-                          <span className="mt-1.5 inline-block text-xs font-medium text-[#7A5B2A] dark:text-[#D4B47C]">
-                            فتح للكتابة والرسم
-                          </span>
-                        )}
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          {canAnnotate && (
+                            <span className="inline-block text-xs font-medium text-[#7A5B2A] dark:text-[#D4B47C]">
+                              فتح للكتابة والرسم
+                            </span>
+                          )}
+                          {file.sourceUrl && /^https?:\/\//i.test(file.sourceUrl) && (
+                            <a
+                              href={file.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 rounded border border-[#E4DDD0] bg-[#F6F3EC] px-1.5 py-0.5 text-[11px] font-medium text-[#142544] transition-colors hover:border-[#B08A4F] dark:border-[#2A3242] dark:bg-[#191F2C] dark:text-[#D4B47C]"
+                              title={file.sourceUrl}
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              من رابط
+                            </a>
+                          )}
+                        </div>
                       </div>
                     </button>
 
@@ -1185,6 +1304,12 @@ export default function App() {
         onEnterFullscreen={enterFullscreen}
         onToggleFullscreen={toggleFullscreen}
         onClose={() => setWriteOutsideOpen(false)}
+      />
+
+      <AddLinkModal
+        open={addLinkOpen}
+        onClose={() => setAddLinkOpen(false)}
+        onImportFromUrl={handleImportFromUrl}
       />
     </div>
   );

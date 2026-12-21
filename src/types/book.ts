@@ -194,6 +194,8 @@ export interface StandaloneFile {
   size: number;
   dataUrl: string;
   kind: 'image' | 'pdf' | 'other';
+  /** Original public URL when imported via link so user can revisit/copy the source */
+  sourceUrl?: string;
   /** Annotatable pages created when user uploads an image or PDF directly without a book */
   pages?: BookPage[];
   createdAt: number;

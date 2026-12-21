@@ -3,6 +3,7 @@ import {
   Camera,
   Circle,
   ClipboardPaste,
+  Download,
   Eraser,
   ExternalLink,
   Eye,
@@ -20,6 +21,7 @@ import {
   Play,
   Presentation,
   Redo2,
+  RefreshCw,
   Square,
   Trash2,
   Triangle,
@@ -28,6 +30,7 @@ import {
 } from 'lucide-react';
 import type { CanvasImage, CanvasShape, CanvasStroke, ShapeType } from '../types/book';
 import { generateId } from '../lib/db';
+import { downloadDesktopOverlayScript } from '../lib/desktopOverlayScript';
 import { getCachedImageSync, loadCachedImage } from '../lib/imageCache';
 import {
   computeInsertedImageBox,
@@ -492,6 +495,54 @@ export function WriteOutsideModal({
           'تعذّر تشغيل مشاركة الشاشة في هذا المتصفح. يمكنك لصق لقطة شاشة أو فتح السبورة الفورية والكتابة براحتك.'
         );
       }
+    } finally {
+      setActivating(false);
+    }
+  };
+
+  const handleSwitchSharedScreen = async () => {
+    if (activating) return;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      showNotice('تعذّر تبديل التطبيق في هذا المتصفح.');
+      return;
+    }
+    setActivating(true);
+    try {
+      const nextStream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          frameRate: { ideal: 30, max: 60 },
+        },
+        audio: false,
+      });
+
+      const oldStream = streamRef.current;
+      streamRef.current = nextStream;
+
+      const track = nextStream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          stopStream();
+          setMode('whiteboard');
+          showNotice('انتهت مشاركة الشاشة — يمكنك متابعة الكتابة على السبورة الفورية.');
+        };
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = nextStream;
+        await videoRef.current.play().catch(() => {});
+      }
+
+      if (oldStream) {
+        oldStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+      }
+
+      setFrozen(false);
+      showNotice('تم تبديل الشاشة/التطبيق بنجاح.');
+    } catch {
+      // User cancelled picker — keep existing active stream unchanged
     } finally {
       setActivating(false);
     }
@@ -967,7 +1018,7 @@ export function WriteOutsideModal({
         />
 
         <div
-          className={`relative w-full max-w-lg overflow-hidden rounded-2xl border bg-[#FFFEFC] shadow-2xl transition-colors dark:bg-[#121620] ${
+          className={`relative max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border bg-[#FFFEFC] shadow-2xl transition-colors dark:bg-[#121620] ${
             dragActive
               ? 'border-[#B08A4F] ring-4 ring-[#B08A4F]/25 dark:border-[#D4B47C]'
               : 'border-[#E4DDD0] dark:border-[#252C3B]'
@@ -1038,6 +1089,39 @@ export function WriteOutsideModal({
                   )}
                 </div>
               )}
+            </div>
+
+            {/* External Desktop Overlay Card (works over ANY app outside the browser) */}
+            <div className="rounded-xl border border-[#142544]/20 bg-[#FFFEFC] p-4 dark:border-[#D4B47C]/25 dark:bg-[#161B26]">
+              <div className="flex items-start gap-3.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#F6F3EC] text-[#7A5B2A] dark:bg-[#222A3A] dark:text-[#D4B47C]">
+                  <Download className="h-4.5 w-4.5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-bold text-[#141923] dark:text-[#F3EFE7]">
+                    الكتابة فوق تطبيقات خارج المتصفح (سطح المكتب)
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-[#626975] dark:text-[#949EAE]">
+                    حمّل أداة «كتبي» الشفافة وخفيفة الحجم للكتابة مباشرة فوق PowerPoint وPDF وZoom وأي برنامج على جهازك دون مكتبات إضافية.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadDesktopOverlayScript();
+                      showNotice(
+                        'تم تنزيل الأداة. شغّلها بالأمر: python kutubi_desktop_overlay.py'
+                      );
+                    }}
+                    className="mt-3 inline-flex items-center gap-2 rounded-lg border border-[#B08A4F]/55 bg-[#FBF7EE] px-3.5 py-2 text-xs font-semibold text-[#7A5B2A] transition-colors hover:bg-[#F3EAD5] dark:border-[#D4B47C]/45 dark:bg-[#D4B47C]/12 dark:text-[#E5C994] dark:hover:bg-[#D4B47C]/22"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    تحميل أداة الكتابة على سطح المكتب (kutubi_desktop_overlay.py)
+                  </button>
+                  <p className="mt-2 text-[11px] leading-relaxed text-[#626975] dark:text-[#949EAE]">
+                    التشغيل: <span dir="ltr" className="inline-block rounded bg-[#F6F3EC] px-1.5 py-0.5 font-mono text-[#142544] dark:bg-[#222A3A] dark:text-[#E5C994]">python kutubi_desktop_overlay.py</span> — شفافة وفوق كل النوافذ مع زر «إيقاف الرسم» للنقر على التطبيق خلفها.
+                  </p>
+                </div>
+              </div>
             </div>
 
             {/* Paste Screenshot or Upload Image Option */}
@@ -1456,16 +1540,28 @@ export function WriteOutsideModal({
           </button>
 
           {mode === 'live-screen' && (
-            <button
-              type="button"
-              onClick={handleToggleFreeze}
-              title={frozen ? 'استئناف البث الحي' : 'تجميد الشاشة للشرح'}
-              className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium ${
-                frozen ? 'bg-[#D4B47C] text-[#0B0E14]' : 'text-[#C8CDD8] hover:bg-white/10'
-              }`}
-            >
-              {frozen ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleToggleFreeze}
+                title={frozen ? 'استئناف البث الحي' : 'تجميد الشاشة للشرح'}
+                className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium ${
+                  frozen ? 'bg-[#D4B47C] text-[#0B0E14]' : 'text-[#C8CDD8] hover:bg-white/10'
+                }`}
+              >
+                {frozen ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                disabled={activating}
+                onClick={handleSwitchSharedScreen}
+                title="تبديل التطبيق/الشاشة"
+                className="flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-[#C8CDD8] hover:bg-white/10 disabled:opacity-40 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">تبديل التطبيق</span>
+              </button>
+            </>
           )}
 
           <button
